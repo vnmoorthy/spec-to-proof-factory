@@ -1,5 +1,5 @@
-Harness: Codex
-Model: gpt-6-astra
+Harness: Claude Code
+Model: claude-opus-5-5
 Effort: high
 
 # adversary

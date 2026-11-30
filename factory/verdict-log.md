@@ -14,3 +14,5 @@ Process skips (time limit, dispatch rule): ledger acceptance criteria are per se
 | 14:58 | W4 | 292e721 | no findings (timing 15/15 under 10 s, max 9.07; research, faults clean); T1, R1 open | W5 35647dd | 35647dd | |
 | 15:22 | S1+S2 | cbc5176ac7899c638101e64220fc53cef6823958 | handed to verifier and adversary (native evidence by core: 88 unit tests, import round trip) | | | |
 | 15:3x | S1+S2 | 202d20938841019fe97cc42f542ba5cc15e30fee | ACCEPT (harness stage 2 12/12 isolated; bb2 6/6; oracle fuzz 4,500 sets 0 divergences; D4 fixed) | known limits RUL-26; screens' quality via surface run | | |
+| 15:36 | S2 | dfc172a | surface browser run 88/88, axe 0 violations (27 runs); two defects fixed (CSP blocked audit tools; uncertain element removed too early) | | dfc172a | |
+| 15:43 | S1+S2 | 32f5e758c027ece8c59f4c363677b10376130cf7 | ACCEPT (isolated harness 122+12; bb2 6/6); reservation: CSP removal is a tooling hardening without requirement | tag stage-2-final | | |

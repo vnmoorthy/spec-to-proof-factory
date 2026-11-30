@@ -19,6 +19,22 @@ S = {"pages": [], "claims": {}, "faults": [], "latency": 0.0, "run_seconds": 0.5
 LOG, RUNS = [], {}
 COST = {("search", "lite"): 1, ("search", "standard"): 5, ("search", "deep"): 15}
 
+R429 = {}
+def limited(op, ident, e):
+    """Per-identity 429s: S["limit429"] = {"n": 3, "ops": [...]}; an early repeat (<1 s) is 429 again."""
+    cfg = S.get("limit429")
+    if not cfg or (cfg.get("ops") and op not in cfg["ops"]): return False
+    with L:
+        cnt, last = R429.get(ident, (0, 0.0))
+        early = cnt > 0 and time.time() - last < 1.0
+        e["early"] = early
+        if early or cnt < cfg.get("n", 3):
+            R429[ident] = (cnt if early else cnt + 1, time.time() + 0.0)
+            return True
+        R429.pop(ident, None)   # answered: the run of 429s is over
+        S["limit429"].setdefault("done", []).append(ident)
+    return False
+
 def fault(op, text):
     with L:
         for f in S["faults"]:
@@ -62,6 +78,10 @@ class H(BaseHTTPRequestHandler):
         """Returns True when the request was already answered (or dropped)."""
         e["units"] = units
         if S["latency"]: time.sleep(S["latency"])
+        ident = op + "|" + json.dumps(self.args, sort_keys=True) + "|" + self.path
+        if limited(op, ident, e) if ident not in (S.get("limit429") or {}).get("done", []) else False:
+            e["units"] = 0; e["status"] = 429; e["fault"] = "429"
+            self.send(429, {"message": "slow down"}); R429[ident] = (R429[ident][0], time.time()); return True
         f = fault(op, text)
         if not f: return None
         e["fault"] = f["mode"]
@@ -81,14 +101,14 @@ class H(BaseHTTPRequestHandler):
         try: self._route(method)
         except (BrokenPipeError, ConnectionResetError, OSError): self.close_connection = True
     def _route(self, method):
-        p = self.path.split("?")[0]; b = self.body() if method == "POST" else {}
+        p = self.path.split("?")[0]; b = self.body() if method == "POST" else {}; self.args = b
         if p == "/_fake/set":
             with L: S.update(b)
             return self.send(200, {})
         if p == "/_fake/clear":
             with L:
-                LOG.clear(); RUNS.clear()
-                S.update(pages=[], claims={}, faults=[], latency=0.0, run_seconds=0.5, trust=True)
+                LOG.clear(); RUNS.clear(); R429.clear()
+                S.update(pages=[], claims={}, faults=[], latency=0.0, run_seconds=0.5, trust=True, limit429=None)
             return self.send(200, {})
         if p == "/_fake/log":
             with L: return self.send(200, LOG)
@@ -107,14 +127,14 @@ class H(BaseHTTPRequestHandler):
         if p.endswith("/v2/extract") and method == "POST":
             url = b.get("url", "")
             e = self.record("extract", provider="nimble", url=url, render=b.get("render"), formats=b.get("formats"))
-            g = self.guard("extract", url, e, 1)
+            g = self.guard("extract", url, e, 3 if b.get("render") else 1)
             if g is True: return
             pg = next((x for x in S["pages"] if x["url"] == url), None)
             if pg is None or g == "nopage":
                 return self.send(200, {"status": "failed", "url": url, "task_id": "t", "status_code": 404, "data": {}, "warnings": []})
             sc = 404 if g == "page404" else 200
             return self.send(200, {"status": "success", "url": url, "task_id": "t", "status_code": sc,
-                                   "data": {"markdown": pg["text"], "html": None}, "metadata": {}})
+                                   "data": {"markdown": pg["text"] if b.get("render") else pg.get("static", pg["text"]), "html": None}, "metadata": {}})
         if p.endswith("/v2/agents/runs") and method == "POST":
             e = self.record("start", provider="nimble", input=b.get("input"), schema=b.get("output_schema"))
             g = self.guard("start", b.get("input", ""), e, 25)

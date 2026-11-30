@@ -12,3 +12,4 @@ Process skips (time limit, dispatch rule): ledger acceptance criteria are per se
 | 14:14 | W4 | 57651d0 | adversary correction: plans.py measures found counts and units, not value correctness; plan ordering rests on those | | | |
 | 14:55 | W1+W2 | 292e721ac472770232d1bd3d15430e2dc8422fe5 | W2, packaging ACCEPT; W1 D1, D2, D3 fixed; REJECT on T1 (Tavily path) pending W5 | isolated harness 122 passed (checks/s1-03-isolated-292e721); clean 2-CPU timing not evidenced | W5 | |
 | 14:58 | W4 | 292e721 | no findings (timing 15/15 under 10 s, max 9.07; research, faults clean); T1, R1 open | W5 35647dd | 35647dd | |
+| 15:22 | S1+S2 | cbc5176ac7899c638101e64220fc53cef6823958 | handed to verifier and adversary (native evidence by core: 88 unit tests, import round trip) | | | |

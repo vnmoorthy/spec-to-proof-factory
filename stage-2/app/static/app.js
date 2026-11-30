@@ -149,15 +149,19 @@ function authScreen(kind) {
   ];
   const messages = h('div');
   const submit = h('button', testid(`${kind}-submit`, {type: 'submit'}), signup ? 'Create account' : 'Log in');
+  let busy = false;
   const form = h('form', {class: 'card narrow', novalidate: true, onsubmit: async (event) => {
     event.preventDefault();
+    if (busy) return;
+    busy = true;
     const read = (name) => document.getElementById(`${kind}-${name}`).value;
     const body = {email: read('email'), password: read('password')};
     if (signup) body.display_name = read('display-name');
     messages.replaceChildren(loading(signup ? 'Creating your account…' : 'Logging in…'));
-    submit.disabled = true;
+    submit.setAttribute('aria-disabled', 'true'); // stays focusable, unlike `disabled`
     const answer = await api('POST', `/auth/${kind}`, {body: JSON.stringify(body)});
-    submit.disabled = false;
+    busy = false;
+    submit.removeAttribute('aria-disabled');
     if (succeeded(answer)) {
       session.start(answer.data);
       const next = new URL(new URLSearchParams(location.search).get('next') || '/', location.origin);
@@ -334,11 +338,13 @@ function dossierScreen(domain) {
   const summary = h('div', {class: 'summary'});
   const refreshButton = h('button', testid('dossier-refresh', {type: 'button'}), 'Refresh research');
   const reloadButton = h('button', testid('dossier-reload', {type: 'button', class: 'quiet'}), 'Reload');
-  const actions = h('div', {class: 'row actions'}, refreshButton, reloadButton,
-    h('a', testid('dossier-evidence-link', {href: `/dossiers/${encodeURIComponent(domain)}/evidence`}), 'View all evidence'));
+  const evidenceLink = h('a', testid('dossier-evidence-link', {href: `/dossiers/${encodeURIComponent(domain)}/evidence`}), 'View all evidence');
+  const actions = h('div', {class: 'row actions'}, refreshButton, reloadButton, evidenceLink);
+  // Reload is always available; the rest needs a dossier.
+  const available = (present) => { refreshButton.hidden = !present; evidenceLink.hidden = !present; };
   const reader = dossierReader(domain, {
     show(data) {
-      actions.hidden = false;
+      available(true);
       summary.replaceChildren(
         h('p', null, 'State ', badge(data.state, data.state, testid('dossier-state', {role: 'status'}))),
         h('p', null, 'Spent ', h('strong', testid('dossier-spent', {'data-units': String(data.spent_units)}), `${Number(data.spent_units).toLocaleString('en-US')} units`)),
@@ -349,7 +355,7 @@ function dossierScreen(domain) {
           data.state === 'failed' ? notice('failed', 'The last research failed.', 'No source could be reached. Refresh to try again.') : null,
           h('div', {class: 'fields'}, FIELDS.map(([name]) => fieldCard(name, data.fields[name])))].filter(Boolean));
     },
-    missing() { actions.hidden = true; summary.replaceChildren(); readError.replaceChildren(); content.replaceChildren(notFound(domain)); },
+    missing() { available(false); summary.replaceChildren(); readError.replaceChildren(); content.replaceChildren(notFound(domain)); },
     failed(haveData) {
       readError.replaceChildren(notice('failed', 'Could not read the dossier.', haveData ? 'What you see may be out of date. Press Reload.' : 'Press Reload to try again.'));
       if (!haveData) content.replaceChildren();
@@ -385,13 +391,12 @@ function dossierScreen(domain) {
   reloadButton.addEventListener('click', () => reader.read());
   const flash = sessionStorage.getItem('dossier.flash');
   if (flash) { sessionStorage.removeItem('dossier.flash'); messages.replaceChildren(notice('success', flash, '')); }
-  actions.hidden = true;
+  available(false);
   page(domain,
     h('p', {class: 'crumb'}, h('a', {href: '/'}, '← All companies')),
     h('h1', testid('dossier-domain'), domain),
     summary, actions, messages, readError, content);
-  // Reload stays available when the first read fails.
-  reader.read().then((read) => { if (!read) actions.hidden = false; });
+  reader.read();
 }
 
 // ---------------------------------------------------------------- evidence

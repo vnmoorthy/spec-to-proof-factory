@@ -11,7 +11,7 @@ the final revision must be listed there.
 | V3 V70 V72 V74 | cap 80, costs, faults | BB V59 V70, EX V3_cap_under_drops, ADV (44 fault sequences on e94fe8a) |
 | V4 V5 V6 V9 V10 | Docker, RUN.md, dependencies | H (image built and started); RUN.md command not executed verbatim by me: NONE |
 | V7 V8 V71 V73 | Nimble alone, via WebRouter, no render, research shape | BB V58 (fake log), EX V4; Tavily optional path: ADV only |
-| V11 | 2 CPU / 3 GiB, 50 in flight | 342f113 container (clean); W5: see verdict |
+| V11 | 2 CPU / 3 GiB, 50 in flight | 35647dd container: 50 builds 6.7 and 7.0 s; blackbox 32/33 then the failed case 3/3 (see verdict) |
 | V12 | no run-time network beyond providers | H isolated |
 | V13 V14 | port, health | BB V14, H |
 | V15 V16 V79 | reset | BB V15 V16, EX V16b |

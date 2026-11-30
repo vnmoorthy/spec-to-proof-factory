@@ -32,6 +32,7 @@ class Providers:
         self.fault = fault or (lambda operation, body: None)
         self.billed = 0
         self.queries = []
+        self.renders = []
         self.calls = 0
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
@@ -41,7 +42,8 @@ class Providers:
         if path.endswith("/search"):
             operation, units = "search", 15 if body.get("full_content") else COST[body["search_depth"]]
         elif path.endswith("/extract"):
-            operation, units = "extract", 1
+            operation, units = "extract", 3 if body.get("render") else 1
+            self.renders.append(body.get("render"))
         elif request.method == "POST":
             operation, units = "start", 25
         else:
@@ -100,7 +102,11 @@ class BuildTest(unittest.IsolatedAsyncioTestCase):
         providers, store, dossier = await self.build()
         self.assertEqual(dossier["state"], "ready")
         values = {name: entry["value"] for name, entry in dossier["fields"].items()}
-        self.assertEqual((values["founded_year"], values["hq_city"], values["ceo"]), (2014, "Lisbon", "Dana Ruiz"))
+        self.assertEqual((values["founded_year"], values["hq_city"]), (2014, "Lisbon"))
+        self.assertEqual(set(providers.renders), {True}, "every page is read as a browser shows it")
+        self.assertIsNone(values["ceo"], "the claimed page could not be read")
+        self.assertIn("https://news.test/x",
+                      [r["request"].get("url") for r in store.journal(DOMAIN) if r["operation"] == "extract"])
         self.assertIsNone(values["funding_total"], "a snippet is never evidence")
         self.assertEqual(sum(1 for q, _ in providers.queries if q == DOMAIN), 1)
         self.assert_accounted(providers, store, dossier)
@@ -120,11 +126,29 @@ class BuildTest(unittest.IsolatedAsyncioTestCase):
             self.assertGreater(dossier["spent_units"], 0)
             self.assert_accounted(providers, store, dossier)
 
-    async def test_refused_extract_is_free_and_page_read_by_deep_search(self):
+    async def test_refused_extract_is_free_and_tried_once_more(self):
         providers, store, dossier = await self.build(
             lambda operation, body: 500 if operation == "extract" else None)
+        extracts = [r for r in store.journal(DOMAIN) if r["operation"] == "extract"]
+        self.assertEqual(len(extracts), 4)  # two pages, two tries each
+        self.assertEqual(sum(r["charged_units"] for r in extracts), 0)
+        self.assert_accounted(providers, store, dossier)
+
+    async def test_429_is_repeated_after_a_second_and_costs_nothing(self):
+        refused: dict = {}
+
+        def fault(operation, body):
+            key = (operation, json.dumps(body, sort_keys=True))
+            refused[key] = refused.get(key, 0) + 1
+            return 429 if operation in ("search", "extract", "start") and refused[key] <= 3 else None
+
+        loop = asyncio.get_running_loop()
+        began = loop.time()
+        providers, store, dossier = await self.build(fault)
+        self.assertGreater(loop.time() - began, 6)  # three waits per call, search then page
+        self.assertEqual(dossier["state"], "ready")
         self.assertEqual(dossier["fields"]["founded_year"]["value"], 2014)
-        self.assertTrue(any(deep for _, deep in providers.queries))
+        self.assertEqual(sum(1 for q, _ in providers.queries if q == DOMAIN), 1)
         self.assert_accounted(providers, store, dossier)
 
     async def test_no_page_is_charged(self):
@@ -134,7 +158,7 @@ class BuildTest(unittest.IsolatedAsyncioTestCase):
             extracts = [r for r in store.journal(DOMAIN) if r["operation"] == "extract"]
             self.assertTrue(extracts)
             self.assertEqual({r["outcome"] for r in extracts}, {"no_page"})
-            self.assertTrue(all(r["charged_units"] == 1 for r in extracts))
+            self.assertTrue(all(r["charged_units"] == 3 for r in extracts))
 
     async def test_page_that_looks_like_a_wall_is_still_evidence(self):
         wall = "Sign in to view more. Log in to continue.\n" + TEXT
@@ -154,7 +178,7 @@ class BuildTest(unittest.IsolatedAsyncioTestCase):
         result = await gate.extract(ledger, "nimble", PAGE)
         await gate.aclose()
         self.assertEqual((result.status, [p["text"] for p in result.pages]), ("ok", [wall]))
-        self.assertEqual(store.get_dossier(DOMAIN)["spent_units"], 1)
+        self.assertEqual(store.get_dossier(DOMAIN)["spent_units"], 3)
 
     async def test_research_that_never_ends_does_not_hold_a_fast_build(self):
         loop = asyncio.get_running_loop()

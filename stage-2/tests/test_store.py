@@ -20,7 +20,10 @@ def fresh():
 
 def known(value, url="https://acme.test/a"):
     return {"value": value, "status": "known",
-            "citations": [{"url": url, "excerpt": "Acme x.", "provider": "nimble"}]}
+            "citations": [{"url": url, "excerpt": "Acme x.", "provider": "nimble"}],
+            "candidates": [{"value": value, "url": url, "excerpt": "Acme x.", "provider": "nimble",
+                            "kind": "own", "published_at": None, "retrieved_at": NOW.isoformat(),
+                            "selected": True}]}
 
 
 def build(store, domain, ready=True, name="Acme, Inc.", units=1):
@@ -110,6 +113,37 @@ class DossierTest(unittest.TestCase):
         self.assertEqual([i["domain"] for i in store.list_dossiers("ZETA", 50, 0)[0]], ["b.test"])
         self.assertEqual(len(store.list_dossiers("", 50, 0)[0]), 3)
         self.assertEqual(store.list_dossiers(None, 1, 2)[1], False)
+
+
+class UpgradeTest(unittest.TestCase):
+    def test_stage_one_export_gains_candidates_from_served_text(self):
+        store = fresh()
+        store.ensure_dossier("acme.test")
+        claim = store.claim_build("acme.test", store.epoch)
+        text = "Kind: news\n\nDana Ruiz is the CEO of Acme.\nSam Ortiz is the CEO of Acme."
+        seq = store.open_call("acme.test", store.epoch, claim["number"], "nimble", "extract",
+                              {"url": "https://news.test/a"}, 1)
+        store.note_response(store.epoch, seq, {"status": 200, "body": json.dumps(
+            {"status": "success", "url": "https://news.test/a", "data": {"markdown": text}})})
+        store.close_call(store.epoch, seq, "ok")
+        store.finish_build("acme.test", store.epoch, claim["number"], True, unknown_fields())
+        old = json.loads(json.dumps(store.export_state()))
+        fields = old["state"]["dossiers"][0]["fields"]
+        for entry in fields.values():
+            del entry["candidates"]
+        fields["ceo"] = {"value": "Dana Ruiz", "status": "known", "citations": [
+            {"url": "https://news.test/a", "excerpt": "Dana Ruiz is the CEO of Acme.", "provider": "nimble"}]}
+        other = Store()
+        self.assertTrue(other.import_state(old))
+        ceo = other.get_dossier("acme.test")["fields"]["ceo"]
+        self.assertEqual((ceo["status"], [c["value"] for c in ceo["candidates"]]),
+                         ("contested", ["Dana Ruiz", "Sam Ortiz"]))
+        self.assertEqual((ceo["candidates"][0]["kind"], ceo["candidates"][0]["retrieved_at"]),
+                         ("news", NOW.isoformat()))
+        again = other.export_state()
+        third = Store()
+        self.assertTrue(third.import_state(json.loads(json.dumps(again))))
+        self.assertEqual(third.export_state(), again)
 
 
 class TransferTest(unittest.TestCase):

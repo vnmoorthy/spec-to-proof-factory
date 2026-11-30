@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 
 from . import select, support
+from .claims import claimed_field
 
 # Which served text of a page gives its candidate when several support the value.
 _FULL, _CLAIM, _SNIPPET = 0, 1, 2
@@ -37,20 +38,24 @@ def _payloads(record: dict):
 
 
 def served_texts(record: dict) -> list:
-    """``(url, text, provider, rank)`` for every page text in one call's answers."""
+    """``(url, text, provider, rank, claim)`` for every page text in one call's answers;
+    ``claim`` is ``(field, claimed value)`` for a research excerpt, else None."""
     provider, operation = record.get("provider"), record.get("operation")
     found = []
 
-    def add(url, text, rank):
+    def add(url, text, rank, claim=None):
         if isinstance(url, str) and url and isinstance(text, str) and text:
-            found.append((url, text, provider, rank))
+            found.append((url, text, provider, rank, claim))
 
     for payload in _payloads(record):
         if operation == "research":
-            for claim in _list(_dict(_dict(payload.get("output")).get("trust")).get("claims")):
+            output = _dict(payload.get("output"))
+            content = _dict(output.get("content"))
+            for claim in _list(_dict(output.get("trust")).get("claims")):
+                name = claimed_field(_dict(claim).get("path"))
                 for cited in _list(_dict(claim).get("citations")):
                     for excerpt in _list(_dict(cited).get("excerpts")):
-                        add(_dict(cited).get("url"), excerpt, _CLAIM)
+                        add(_dict(cited).get("url"), excerpt, _CLAIM, (name, content.get(name)))
         elif operation == "search":
             for item in map(_dict, _list(payload.get("results"))):
                 if provider == "nimble":
@@ -75,34 +80,37 @@ def _collapsed(text: str) -> str:
     return " ".join(text.split())
 
 
-def last_ready_texts(domain: str, fields: dict, journal: list) -> list:
-    """The served texts of the latest build with an answered call whose texts hold every
-    exported citation (the exported fields are those of the last ``ready`` build)."""
+def last_ready_texts(dossier: dict, journal: list) -> list:
+    """The served texts of the dossier's last stage-1 build that completed ``ready``.
+
+    ``spent_units`` is that of the state exported, so builds past the one at which the
+    charges reach it were still running; of the rest, the last with an answered call.
+    """
     builds: dict = {}
-    answered = set()
     for record in journal:
-        if record.get("domain") != domain:
-            continue
-        builds.setdefault(record.get("build"), []).extend(served_texts(record))
-        if record.get("outcome") == "ok":
-            answered.add(record.get("build"))
-    cited = [c["excerpt"] for f in fields.values() for c in f["citations"]]
-    numbers = sorted(answered, reverse=True)
-    for number in numbers:
-        texts = [_collapsed(t) for _, t, _, _ in builds[number]]
-        if all(any(_collapsed(excerpt) in text for text in texts) for excerpt in cited):
-            return builds[number]
-    return builds[numbers[0]] if numbers else []
+        if record.get("domain") == dossier["domain"]:
+            builds.setdefault(record.get("build"), []).append(record)
+    total, chosen = 0, None
+    for number in sorted(builds):
+        records = builds[number]
+        total += sum(r.get("charged_units") or 0 for r in records)
+        if total > dossier["spent_units"]:
+            break
+        if any(r.get("outcome") == "ok" for r in records):
+            chosen = number
+        if total == dossier["spent_units"]:
+            break
+    return [text for record in builds.get(chosen, []) for text in served_texts(record)]
 
 
 def fields_from_journal(domain: str, dossier: dict, journal: list) -> dict:
     """Stage-2 fields for an imported stage-1 dossier (its fields are already validated)."""
     old, at = dossier["fields"], dossier["researched_at"]
     per_field: dict = {name: {} for name in support.FIELDS}  # field -> (url, value) -> (rank, candidate)
-    texts = last_ready_texts(domain, old, journal) if at is not None else []
+    texts = last_ready_texts(dossier, journal) if at is not None else []
     meta: dict = {}  # url -> (kind, published_at) as the served page headers record them
     prose: dict = {}  # url -> the prose of its full texts
-    for url, text, _, rank in texts:
+    for url, text, _, rank, _ in texts:
         if rank == _FULL:
             kind, published = meta.get(url, (None, None))
             meta[url] = (kind or select.declared_kind(text), published or select.published_of(text))
@@ -116,10 +124,13 @@ def fields_from_journal(domain: str, dossier: dict, journal: list) -> dict:
                 "value": value, "url": url, "excerpt": excerpt, "provider": provider, "kind": kind,
                 "published_at": published, "retrieved_at": at, "selected": False})
 
-    for url, text, provider, rank in sorted(texts, key=lambda t: (t[3], t[0], t[2] or "", t[1])):
+    for url, text, provider, rank, claim in sorted(texts, key=lambda t: (t[3], t[0], t[2] or "", t[1])):
         if provider not in select.PROVIDERS:
             continue
         for (field, value), excerpt in select.page_values(domain, text).items():
+            # A research excerpt counts for its own field and claimed value (RUL-3 b) ...
+            if claim is not None and (field != claim[0] or not support.claim_matches(field, claim[1], value)):
+                continue
             # A partial text may cut a sentence short: where the whole page is held, the
             # excerpt must be in it; a snippet alone counts only for a finished sentence.
             if rank != _FULL:

@@ -23,7 +23,7 @@ SLOW_RESEARCH_END = 90.0
 LIVE_RESEARCH_END = 240.0
 LAST_CALL = 230.0        # no new call after this; one made here still waits over 30 s
 HARD_END = 270.0         # every build has ended well before 300 s
-CITED_RENDERS = 5        # page reads held back for the pages research cites
+CITED_RENDERS = 6        # page reads held back for the pages research cites
 FAST_CITED_WAIT = 5.5    # a fast build releases them if research is not done by now
 RENDER = EXTRACT_COST["nimble"]
 DEAD_AFTER = 3           # lost calls in a row after which a provider is left alone, if there is another
@@ -282,6 +282,8 @@ class Build:
             if room <= 0:
                 return
             batch, pending = pending[:room], pending[room:]
+            batch = [u for u in batch if u not in self.tried]
+            self.tried.update(batch)  # claimed now, so no other reader asks for the same page
             await asyncio.gather(*(self.extract(u) for u in batch))
 
     async def research(self) -> None:

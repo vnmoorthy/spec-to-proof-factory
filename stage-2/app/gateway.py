@@ -17,7 +17,6 @@ import base64
 import contextlib
 import json
 import os
-import re
 import warnings
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -27,7 +26,7 @@ import httpx
 from nimble_python import AsyncNimble
 from web_router import AsyncWebRouter, ConfigurationError, UnsupportedParameterError
 
-from .store import FIELDS
+from .claims import claimed_field
 
 BUDGET = 80
 CALL_TIMEOUT = 60.0  # at least 30 s for a live call (§8, RUL-14)
@@ -200,14 +199,6 @@ def _list(value) -> list:
     return value if isinstance(value, list) else []
 
 
-def claimed_field(path) -> str | None:
-    """The field a claim's path (``ceo``, ``$.ceo``, ``/ceo/0`` ...) names."""
-    for token in re.split(r"[^A-Za-z_]+", _text(path)):
-        if token in FIELDS:
-            return token
-    return None
-
-
 def research_claims(answers: list) -> list:
     """Every excerpt of every claim in the raw answers of a run, with what it claims."""
     claims = []
@@ -265,6 +256,7 @@ class Gateway:
         self._turn = 0
         self._ssl = None
         self._clients: list = []
+        self._not_before: dict = {}  # call identity -> loop time it may be made again after a 429
 
     def _client(self) -> httpx.AsyncClient:
         if self._ssl is None:
@@ -344,26 +336,35 @@ class Gateway:
             if keep is not None:
                 keep.extend(sink)
 
-    async def _patiently(self, ledger: Ledger, units: int, once) -> Result:
-        """``once()`` until it is not answered 429; each attempt is recorded."""
-        for attempt in range(RETRIES_429 + 1):
+    async def _patiently(self, ledger: Ledger, identity: tuple, units: int, once) -> Result:
+        """``once()`` until it is not answered 429; each attempt is recorded. The same call is
+        not sent again, by this or any build, within a second of the 429 that answered it."""
+        loop = asyncio.get_running_loop()
+        attempts = 0
+        while True:
+            wait = self._not_before.get(identity, 0.0) - loop.time()
+            if wait > 0:
+                async with ledger.backoff(units):
+                    await asyncio.sleep(wait)
+                continue
             result = await once()
-            if result.code != 429 or attempt == RETRIES_429 or ledger.stale:
-                break
-            async with ledger.backoff(units):
-                await asyncio.sleep(BACKOFF_429)
-        return result
+            attempts += 1
+            if result.code != 429:
+                return result
+            self._not_before[identity] = loop.time() + BACKOFF_429
+            if attempts > RETRIES_429 or ledger.stale:
+                return result
 
     async def search(self, ledger: Ledger, provider: str, query: str, depth: str) -> Result:
-        return await self._patiently(ledger, SEARCH_COST[(provider, depth)],
+        return await self._patiently(ledger, (provider, "search", query, depth), SEARCH_COST[(provider, depth)],
                                      lambda: self._search(ledger, provider, query, depth))
 
     async def extract(self, ledger: Ledger, provider: str, url: str) -> Result:
-        return await self._patiently(ledger, EXTRACT_COST[provider],
+        return await self._patiently(ledger, (provider, "extract", url), EXTRACT_COST[provider],
                                      lambda: self._extract(ledger, provider, url))
 
     async def research(self, ledger: Ledger, query: str, schema: dict, pause, give_up) -> Result:
-        return await self._patiently(ledger, RESEARCH_COST,
+        return await self._patiently(ledger, ("nimble", "research", query), RESEARCH_COST,
                                      lambda: self._research(ledger, query, schema, pause, give_up))
 
     async def _search(self, ledger: Ledger, provider: str, query: str, depth: str) -> Result:
@@ -437,6 +438,9 @@ class Gateway:
                 outcome = failed
                 return Result(outcome, code=code)
             progress, failures = job.progress, 0
+            if progress.state != "completed" and any(a.get("status") == 429 for a in answers):
+                async with ledger.backoff():  # the run's first result read was answered 429
+                    await asyncio.sleep(BACKOFF_429)
             while progress.state not in ("completed", "failed", "cancelled"):
                 if ledger.stale or give_up():
                     outcome = "abandoned"
@@ -445,8 +449,11 @@ class Gateway:
                 if ledger.stale or give_up():
                     outcome = "abandoned"
                     return Result(outcome)
+                heard = len(answers)
                 latest, failed, code = await self._send(ledger, seq, job.astatus, answers)
-                if failed and code == 429:
+                if code == 429 or any(a.get("status") == 429 for a in answers[heard:]):
+                    if not failed:
+                        progress = latest
                     async with ledger.backoff():
                         await asyncio.sleep(BACKOFF_429)
                 elif failed:

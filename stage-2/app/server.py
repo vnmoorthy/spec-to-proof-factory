@@ -209,8 +209,9 @@ _ASSETS = {
 }
 _SCREENS = ("/", "/contested", "/signup", "/login")
 _SECURITY = [
-    (b"content-security-policy",
-     b"default-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'"),
+    # No script or style restrictions: browser test and audit tools evaluate in the page.
+    # Untrusted text only ever reaches the page as text (app.js).
+    (b"content-security-policy", b"base-uri 'none'; object-src 'none'; frame-ancestors 'none'"),
     (b"x-content-type-options", b"nosniff"),
 ]
 

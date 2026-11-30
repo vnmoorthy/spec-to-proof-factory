@@ -79,6 +79,12 @@ function notice(kind, title, text, attributes, ...actions) {
 
 const loading = (text) => h('p', {class: 'loading', role: 'status'}, text);
 
+// While a retry is in flight the outcome is still unknown: that notice stays until an answer.
+function sending(messages, text, retrying) {
+  const unknown = retrying ? messages.querySelector('.notice.is-uncertain') : null;
+  messages.replaceChildren(...[unknown, loading(text)].filter(Boolean));
+}
+
 // ---------------------------------------------------------------- requests
 
 // status 0 means no answer arrived: the outcome is unknown.
@@ -200,10 +206,11 @@ function listScreen() {
     event.preventDefault();
     if (busy) return;
     const body = JSON.stringify({domain: domain.value});
-    if (!attempt || attempt.body !== body) attempt = {key: newKey(), body};
+    const retrying = Boolean(attempt) && attempt.body === body;
+    if (!retrying) attempt = {key: newKey(), body};
     busy = true;
     submit.setAttribute('aria-disabled', 'true');
-    messages.replaceChildren(loading('Sending your request…'));
+    sending(messages, 'Sending your request…', retrying);
     const answer = await api('POST', '/dossiers', attempt);
     busy = false;
     submit.removeAttribute('aria-disabled');
@@ -366,10 +373,11 @@ function dossierScreen(domain) {
   let busy = false;
   refreshButton.addEventListener('click', async () => {
     if (busy) return;
-    if (!attempt) attempt = {key: newKey()};
+    const retrying = Boolean(attempt);
+    if (!retrying) attempt = {key: newKey()};
     busy = true;
     refreshButton.setAttribute('aria-disabled', 'true');
-    messages.replaceChildren(loading('Asking for a refresh…'));
+    sending(messages, 'Asking for a refresh…', retrying);
     const answer = await api('POST', `/dossiers/${encodeURIComponent(domain)}/refresh`, attempt);
     busy = false;
     refreshButton.removeAttribute('aria-disabled');

@@ -297,6 +297,11 @@ class Screens(Base):
         self.assertEqual(self.get("/static/../server.py")[0], 404)
         self.assertEqual(self.get("/static/index.js")[0], 404)
 
+    def test_page_can_be_driven_and_audited_but_not_framed(self):
+        policy = self.get("/", "text/html")[1][b"content-security-policy"]
+        self.assertIn(b"frame-ancestors 'none'", policy)
+        self.assertNotIn(b"default-src", policy)
+
     def test_untrusted_text_is_never_written_as_markup(self):
         script = self.get("/static/app.js")[2]
         for sink in (b"innerHTML", b"outerHTML", b"insertAdjacentHTML", b"document.write", b"eval("):

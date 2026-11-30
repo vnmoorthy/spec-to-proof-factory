@@ -10,7 +10,7 @@ import asyncio
 import logging
 
 from . import support
-from .gateway import SEARCH_COST, Gateway, Ledger
+from .gateway import EXTRACT_COST, SEARCH_COST, Gateway, Ledger
 
 log = logging.getLogger("dossier.builder")
 
@@ -24,23 +24,31 @@ LIVE_RESEARCH_END = 240.0
 LAST_CALL = 230.0        # no new call after this; one made here still waits over 30 s
 HARD_END = 270.0         # every build has ended well before 300 s
 CLAIM_RESERVE = 6        # units held back to read pages that only research cites
-DEEP_COST = SEARCH_COST[("nimble", "deep")]
+DEAD_AFTER = 3           # lost calls in a row after which a provider is left alone, if there is another
+EXACT_LOST_LIMIT = {"nimble": 2, "tavily": 1}  # lost exact-domain searches before giving up on one
 
+# The first round: many cheap searches, so pages found for only one wording are found too.
+# The words are those of the statement phrases (Appendix A.3).
 FIELD_QUERIES = (
     "{name} legal name registered company",
+    "{name} registered name legal entity",
+    "{name} name of record registered as",
     "{name} headquarters headquartered in city",
+    "{name} head office based in",
+    "{name} registered office registered seat",
     "{name} CEO chief executive officer",
+    "{name} chief executive",
+    "{name} leadership CEO",
     "{name} founded year established",
+    "{name} founding incorporated",
+    "{name} established history",
     "{name} employees headcount staff",
+    "{name} employs people",
+    "{name} workforce team size",
     "{name} funding raised investment",
+    "{name} invested investment",
+    "{name} raised round investors",
     "{domain} company about",
-)
-DEEP_QUERIES = (
-    "{name} company profile",
-    "{name} {domain} company facts and history",
-    "{name} headquarters chief executive founded",
-    "{name} employees funding raised legal name",
-    "about {name} {domain}",
 )
 
 _gateway: Gateway | None = None
@@ -125,9 +133,12 @@ class Build:
         self.order: dict = {}   # url -> preference, for a deterministic source order
         self.tried: set = set()
         self.began = 0.0
-        self.deep_queries = list(DEEP_QUERIES)
-        self.exact_open = True  # no exact-domain search answered or given up yet
-        self.exact_lost = 0
+        self.found_by: dict = {}   # url -> queries whose results named it
+        self.deep_used: set = set()
+        self.deep_covered: set = set()
+        self.exact_open = True     # no exact-domain search answered or given up yet
+        self.exact_lost = {"nimble": 0, "tavily": 0}
+        self.lost_run = {"nimble": 0, "tavily": 0}  # lost calls in a row
 
     def elapsed(self) -> float:
         return asyncio.get_running_loop().time() - self.began
@@ -155,14 +166,14 @@ class Build:
             outcome = (await asyncio.gather(work, return_exceptions=True))[0]
             if isinstance(outcome, Exception):
                 log.error("build ended early", exc_info=outcome)
-        self.finish()
+        await self.finish()
 
-    def finish(self) -> None:
+    async def finish(self) -> None:
         fields = None
         ready = self.succeeded
-        if ready:
-            try:
-                fields = support.decide(self.domain, self.sources())
+        if ready and not self.ledger.stale:
+            try:  # off the event loop: large pages take a while, and requests must not wait
+                fields = await asyncio.to_thread(support.decide, self.domain, self.sources())
             except Exception:
                 log.exception("could not decide the fields")
                 ready = False
@@ -184,42 +195,71 @@ class Build:
 
     # -- calls -----------------------------------------------------------
 
+    def avoid(self, provider: str) -> bool:
+        """Whether to leave a silent provider alone because there is another to ask."""
+        return self.gate.tavily and self.lost_run[provider] >= DEAD_AFTER
+
+    def heard(self, provider: str, result) -> None:
+        if result.status == "unobserved":
+            self.lost_run[provider] += 1
+        elif result.status != "skipped":
+            self.lost_run[provider] = 0
+        self.absorb(result)
+
+    async def ask(self, provider: str, query: str, depth: str):
+        result = await self.gate.search(self.ledger, provider, query, depth)
+        self.heard(provider, result)
+        for hit in result.urls:
+            self.found_by.setdefault(hit["url"], []).append(query)
+        return result
+
     async def search(self, query: str, depth: str, providers: list):
         """Try ``providers`` in turn until one answers; a lost answer is retried only once."""
-        result, lost = None, 0
-        for attempt, provider in enumerate(providers):
+        result, sent, lost = None, 0, 0
+        for provider in providers:
             if not self.may_call():
                 break
-            if attempt:
+            if self.avoid(provider):
+                continue
+            if sent:
                 await asyncio.sleep(0.2)
-            result = await self.gate.search(self.ledger, provider, query, depth)
-            self.absorb(result)
+                if self.avoid(provider):
+                    continue
+            result = await self.ask(provider, query, depth)
+            sent += 1
             lost += result.status == "unobserved"
             if result.ok or result.status == "skipped" or lost >= 2:
                 break
         return result
 
     async def exact_search(self, providers: list):
-        """The one search whose query is exactly the domain (§4). Refusals are free and do
-        not count, so it is repeated; once answered, or twice lost, it is never sent again."""
-        result = None
-        for attempt, provider in enumerate(providers):
+        """The one search whose query is exactly the domain (§4). Refusals are free and do not
+        count, so it is repeated; once answered it is never sent again, and a provider that
+        loses it (twice for Nimble, once for Tavily) is not asked again."""
+        answer, sent = None, 0
+        configured = ["nimble"] + (["tavily"] if self.gate.tavily else [])
+        for provider in providers:
             if not self.exact_open or not self.may_call():
                 break
-            if attempt:
+            if self.exact_lost[provider] >= EXACT_LOST_LIMIT[provider] or self.avoid(provider):
+                continue
+            if sent:
                 await asyncio.sleep(0.2)
-            result = await self.gate.search(self.ledger, provider, self.domain, "lite")
-            self.absorb(result)
-            self.exact_lost += result.status in ("unobserved", "bad_answer")
-            if result.status in ("ok", "skipped") or self.exact_lost >= 2:
-                self.exact_open = False
-        return result
+            result = await self.ask(provider, self.domain, "lite")
+            sent += 1
+            if result.ok:
+                self.exact_open, answer = False, result
+            elif result.status in ("unobserved", "bad_answer"):
+                self.exact_lost[provider] += 1
+                if all(self.exact_lost[p] >= EXACT_LOST_LIMIT[p] for p in configured):
+                    self.exact_open = False
+        return answer
 
     async def late_exact(self) -> None:
         """Keep asking while the rest of the build goes on, and read what it finds."""
         providers = (["tavily"] if self.gate.tavily else []) + ["nimble"] * 8
         result = await self.exact_search(providers)
-        if result is not None and result.ok:
+        if result is not None:
             found = rank_urls(self.domain, [result])
             for url in found:
                 self.order.setdefault(url, len(self.order))
@@ -228,23 +268,34 @@ class Build:
     async def extract(self, url: str) -> None:
         self.tried.add(url)
         plan = ["nimble", "nimble"] + (["tavily"] if self.gate.tavily else [])
-        for attempt, provider in enumerate(plan):
-            if not self.may_call():
-                return
-            if attempt:
+        sent = 0
+        while plan and self.may_call():
+            provider = plan.pop(0)
+            if self.avoid(provider):
+                continue
+            if sent:
                 await asyncio.sleep(0.2)
             result = await self.gate.extract(self.ledger, provider, url)
-            self.absorb(result)
+            self.heard(provider, result)
+            if result.status == "skipped":
+                break
+            sent += 1
             if result.status not in ("refused", "unobserved", "bad_answer"):
                 return
-            if result.status == "unobserved" and attempt:
-                return
+            if result.status == "unobserved":
+                if self.gate.tavily:  # one lost answer is enough: go to the other provider
+                    plan = [p for p in plan if p != provider]
+                elif sent >= 2:
+                    return
+        if not sent:
+            self.tried.discard(url)  # never asked for, so it has not failed
 
     async def extract_all(self, urls: list, hold) -> None:
         """Read ``urls`` in order while more than ``hold()`` units remain."""
         pending = [u for u in urls if u not in self.tried]
         while pending and self.may_call():
-            room = self.ledger.left - hold()
+            cost = EXTRACT_COST["tavily" if self.avoid("nimble") else "nimble"]
+            room = (self.ledger.left - hold()) // cost
             if room <= 0:
                 return
             batch, pending = pending[:room], pending[room:]
@@ -276,27 +327,45 @@ class Build:
             if result.status != "refused":  # only a refused start is free to repeat
                 return
 
-    def unread(self, urls: list) -> list:
+    def failed_pages(self) -> list:
+        """Pages asked for and not read, that no full-page search has tried to cover."""
         read = {url for url, _, _ in self.pages}
-        return [u for u in urls if u not in read]
+        return sorted((u for u in self.tried - read - self.deep_covered),
+                      key=lambda u: (self.order.get(u, len(self.order)), u))
 
-    async def deepen(self, urls: list, hold) -> None:
-        """Full-page searches while a page found is still unread (another way to read it)
-        or a field still lacks support, and the budget allows."""
-        providers = ["nimble"] + (["tavily"] if self.gate.tavily else [])
+    def recovery_queries(self, failed: list, most: int) -> list:
+        """Full-page queries that between them returned the most of ``failed``."""
         name = support.company_name(self.domain)
-        while self.deep_queries and self.may_call():
-            room = (self.ledger.left - hold()) // DEEP_COST
-            if room <= 0:
+        left, chosen = list(failed), []
+        while left and len(chosen) < most:
+            covers: dict = {}
+            for url in left:
+                for found in self.found_by.get(url) or [f"{name} {self.domain}"]:
+                    query = f"{found} page"  # never the bare domain (§4)
+                    if query not in self.deep_used:
+                        covers.setdefault(query, []).append(url)
+            if not covers:
+                break
+            query = max(covers, key=lambda q: len(covers[q]))
+            chosen.append(query)
+            self.deep_used.add(query)
+            self.deep_covered.update(covers[query])
+            left = [u for u in left if u not in covers[query]]
+        return chosen
+
+    async def recover(self, hold) -> None:
+        """Another way to read pages whose extract failed: full-page searches, while budget allows."""
+        providers = ["nimble"] + (["tavily"] if self.gate.tavily else [])
+        while self.may_call():
+            failed = self.failed_pages()
+            cost = SEARCH_COST[("tavily" if self.avoid("nimble") else "nimble", "deep")]
+            room = (self.ledger.left - hold()) // cost
+            if not failed or room <= 0:
                 return
-            if not self.unread(urls):
-                fields = support.decide(self.domain, self.sources())
-                if all(entry["status"] == "known" for entry in fields.values()):
-                    return
-                room = min(room, 3)  # side by side, to end sooner
-            batch, self.deep_queries = self.deep_queries[:room], self.deep_queries[room:]
-            await asyncio.gather(*(
-                self.search(q.format(name=name, domain=self.domain), "deep", providers) for q in batch))
+            queries = self.recovery_queries(failed, min(room, 3))
+            if not queries:
+                return
+            await asyncio.gather(*(self.search(q, "deep", providers) for q in queries))
 
     # -- the plan --------------------------------------------------------
 
@@ -304,7 +373,8 @@ class Build:
         research = asyncio.ensure_future(self.research())  # reserves its 25 units first
         late = None
         try:
-            searches = [self.exact_search(["nimble"] * 3)]
+            first = ["nimble", "nimble", "tavily"] if self.gate.tavily else ["nimble"] * 3
+            searches = [self.exact_search(first)]
             searches += [self.search(q, "lite", ["nimble", "nimble"]) for q in search_queries(self.domain)]
             if self.gate.tavily:
                 name = support.company_name(self.domain)
@@ -321,18 +391,17 @@ class Build:
 
             late = asyncio.ensure_future(self.late_exact())
             await self.extract_all(urls, hold)
-            await self.deepen(urls, hold)
+            await self.recover(hold)
             await research
             cited = list(dict.fromkeys(c["url"] for c in self.claims))
             for url in cited:
                 self.order.setdefault(url, len(self.order))
-            # Claimed pages, then pages left unread while units were held back; a deep
-            # search runs beside them with whatever those reads do not need.
-            rest = list(dict.fromkeys(cited + urls))
+            # Pages left unread while units were held back, then pages only research cites.
+            rest = list(dict.fromkeys(urls + cited))
             await asyncio.gather(
                 late,
                 self.extract_all(rest, spare),
-                self.deepen(rest, lambda: spare() + sum(u not in self.tried for u in rest)))
+                self.recover(lambda: spare() + sum(u not in self.tried for u in rest)))
         finally:
             unfinished = [task for task in (research, late) if task is not None and not task.done()]
             for task in unfinished:

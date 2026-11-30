@@ -34,7 +34,7 @@ LIVE_HOST = "sdk.nimbleway.com"
 MAX_RESULTS = 10
 # httpcore's pool scans every connection for every waiting request, so one pool shared by
 # hundreds of concurrent calls costs quadratic CPU. Calls are spread over several routers.
-SHARDS = 16
+SHARDS = 32
 SEARCH_COST = {
     ("nimble", "lite"): 1, ("nimble", "fast"): 5, ("nimble", "deep"): 15,
     ("tavily", "lite"): 8, ("tavily", "fast"): 16, ("tavily", "deep"): 16,

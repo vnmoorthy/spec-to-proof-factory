@@ -50,13 +50,19 @@ warnings.filterwarnings("ignore", message="Pydantic serializer warnings")
 _CAPTURE: ContextVar[list | None] = ContextVar("dossier_capture", default=None)
 
 
+async def _stamp(request: httpx.Request) -> None:
+    request.extensions["dossier_sent"] = asyncio.get_running_loop().time()
+
+
 async def _retain(response: httpx.Response) -> None:
     """Keep the answer exactly as received. Request headers carry the key and are left out."""
     sink = _CAPTURE.get()
     if sink is None:
         return
     body = await response.aread()
+    sent = response.request.extensions.get("dossier_sent")
     record = {
+        "seconds": None if sent is None else round(asyncio.get_running_loop().time() - sent, 3),
         "method": response.request.method,
         "url": str(response.request.url),
         "request_body": response.request.content.decode("utf-8", "replace"),
@@ -225,7 +231,7 @@ class Gateway:
         client = httpx.AsyncClient(
             verify=self._ssl,
             transport=self._transport,
-            event_hooks={"response": [_retain]},
+            event_hooks={"request": [_stamp], "response": [_retain]},
             limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
             timeout=self.call_timeout,
             follow_redirects=True,
@@ -282,7 +288,10 @@ class Gateway:
             return None, status, code
         finally:
             _CAPTURE.reset(token)
-            ledger.slowest = max(ledger.slowest, loop.time() - started)
+            # The wait for one answer: one exchange may hold two (a run's status, then its result).
+            waits = [a["seconds"] for a in sink if a.get("seconds") is not None]
+            unanswered = not waits or "error" in sink[-1]
+            ledger.slowest = max([ledger.slowest, *waits] + ([loop.time() - started] if unanswered else []))
             ledger.note(seq, sink)
             if keep is not None:
                 keep.extend(sink)

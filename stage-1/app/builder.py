@@ -17,6 +17,7 @@ log = logging.getLogger("dossier.builder")
 # Times are seconds since the build started.
 FAST_ANSWER = 1.5        # every answer this quick: the 10 s bound of §8 applies
 FAST_RESEARCH_END = 7.8  # then stop waiting for a research run here
+FAST_LAST_CALL = 8.4     # and start no further call here
 SLOW_RESEARCH_END = 90.0
 LIVE_RESEARCH_END = 240.0
 LAST_CALL = 230.0        # no new call after this; one made here still waits over 30 s
@@ -120,8 +121,13 @@ class Build:
     def elapsed(self) -> float:
         return asyncio.get_running_loop().time() - self.began
 
+    def fast(self) -> bool:
+        """Not live, and every answer so far came quickly enough for the 10 s bound to apply."""
+        return not self.gate.live and self.ledger.slowest <= FAST_ANSWER
+
     def may_call(self) -> bool:
-        return not self.ledger.stale and self.elapsed() < LAST_CALL
+        last = FAST_LAST_CALL if self.fast() else LAST_CALL
+        return not self.ledger.stale and self.elapsed() < last
 
     async def run(self) -> None:
         self.began = asyncio.get_running_loop().time()
@@ -177,7 +183,7 @@ class Build:
 
     async def exact_search(self):
         # The one search whose query is exactly the domain (§4).
-        providers = ["nimble", "nimble"] + (["tavily"] if self.gate.tavily else []) + ["nimble"]
+        providers = ["nimble"] * 3 + (["tavily"] if self.gate.tavily else [])
         return await self.search(self.domain, "lite", providers)
 
     async def extract(self, url: str) -> None:
@@ -214,10 +220,8 @@ class Build:
         def give_up() -> bool:
             if self.gate.live:
                 end = LIVE_RESEARCH_END
-            elif self.ledger.slowest <= FAST_ANSWER:
-                end = FAST_RESEARCH_END
             else:
-                end = SLOW_RESEARCH_END
+                end = FAST_RESEARCH_END if self.fast() else SLOW_RESEARCH_END
             return self.elapsed() >= end
 
         for attempt in range(2):
@@ -275,10 +279,12 @@ class Build:
             cited = list(dict.fromkeys(c["url"] for c in self.claims))
             for url in cited:
                 self.order.setdefault(url, len(self.order))
-            await self.extract_all(cited, lambda: 0)
-            # Pages left unread while units were held back for research.
-            await self.extract_all(urls, lambda: 0)
-            await self.deepen(urls + cited, lambda: 0)
+            # Claimed pages, then pages left unread while units were held back; a deep
+            # search runs beside them with whatever those reads do not need.
+            rest = list(dict.fromkeys(cited + urls))
+            await asyncio.gather(
+                self.extract_all(rest, lambda: 0),
+                self.deepen(rest, lambda: sum(u not in self.tried for u in rest)))
         finally:
             if not research.done():
                 research.cancel()

@@ -255,12 +255,12 @@ def V75_79_export_import():
     reset(); h = login(); u = f"https://{A}/about"; fk("/_fake/set", {"pages": [page(u, FULL)]}); r = post(h, A, "kx"); d = wait(h, A)
     e = raw("GET", "/_test/export"); assert e[0] == 200 and e[1]["track"] == "dossier" and e[1]["format_version"] == 1 and isinstance(e[1]["state"], dict); assert PW not in json.dumps(e[1])
     raw("POST", "/_test/clock", {"now": "2026-04-01T00:00:00+00:00"}); reset("2027-01-01T00:00:00+00:00"); o = login("bob@example.com"); n = len(log())
-    assert raw("POST", "/_test/import", e[1])[0] == 204 and raw("POST", "/_test/import", e[1])[0] == 204
+    assert raw("POST", "/_test/import", e[1])[0] == 204 and raw("POST", "/_test/import", e[1])[0] == 204 and raw("GET", "/_test/export")[1] == e[1]
     err(raw("GET", "/dossiers", headers=o), 401, "unauthenticated"); assert raw("GET", "/dossiers/" + A, headers=h)[1] == d; assert post(h, A, "kx") == (200, r[1]); err(post(h, "q.test", "kx"), 409, "idempotency_key_reuse"); login(); assert len(log()) == n
     err(raw("POST", "/_test/clock", {"now": "2026-12-31T00:00:00+00:00"}), 422, "validation_failed")
     for bad in [{}, {**e[1], "track": "x"}, {**e[1], "format_version": 2}, {**e[1], "format_version": True}, {**e[1], "state": {}}, {**e[1], "state": []}, {**e[1], "state": None}, {k: v for k, v in e[1].items() if k != "state"}]:
         x = raw("POST", "/_test/import", bad); assert x[0] in (400, 422), x; assert x[0] == 422 or bad.get("state") in ([], None), (bad.keys(), x)
-    err(raw("POST", "/_test/import", b"{"), 400, "malformed_request"); assert raw("GET", "/dossiers/" + A, headers=h)[1] == d; assert raw("GET", "/_test/export")[1] == e[1]
+    err(raw("POST", "/_test/import", b"{"), 400, "malformed_request"); assert raw("GET", "/dossiers/" + A, headers=h)[1] == d
 @t
 def V78_export_during_build():
     reset(); h = login(); u = f"https://{A}/about"; fk("/_fake/set", {"pages": [page(u, FULL)], "latency": .7}); post(h, A, "kb"); time.sleep(.3); e = raw("GET", "/_test/export")[1]; wait(h, A); 

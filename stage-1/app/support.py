@@ -360,6 +360,10 @@ def _years(text):
     ]
 
 
+def _range_of(count):
+    return next((label for top, label in _HEADCOUNT_RANGES if count <= top), "10001+")
+
+
 def _headcounts(text):
     found = []
     for number in _plain_numbers(text):
@@ -370,7 +374,7 @@ def _headcounts(text):
             continue
         # Any number this long is far beyond the last bound.
         count = int(digits) if len(digits) <= 6 else 10**6
-        found.append(next((label for top, label in _HEADCOUNT_RANGES if count <= top), "10001+"))
+        found.append(_range_of(count))
     return found
 
 
@@ -430,14 +434,67 @@ def supported_value(domain, field, excerpt):
     return _value_in(domain, field, text)
 
 
+# ---------------------------------------------------------------- research claims
+
+# A claimed value may be spelt in any way; this reads numbers with an optional scale.
+_CLAIM_NUMBER = re.compile(
+    r"([0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?)\s*(thousand|million|billion|mn|mm|bn|k|m|b)?(?![^\W\d_])",
+    re.IGNORECASE,
+)
+_CLAIM_SCALES = {**_SCALES, "mm": 10**6, "b": 10**9}
+
+
+def _claim_numbers(claimed):
+    found = []
+    for number, scale in _CLAIM_NUMBER.findall(claimed[:MAX_EXCERPT]):
+        whole, _, fraction = number.replace(",", "").partition(".")
+        value, remainder = divmod(
+            int(whole + fraction) * _CLAIM_SCALES[scale.lower()], 10 ** len(fraction)
+        )
+        found.append(value if remainder == 0 else None)
+    return found
+
+
+def _loose(text):
+    return " ".join(text.replace(",", " ").split()).rstrip(".").casefold()
+
+
+def claim_matches(field, claimed, value):
+    """Whether a research claim's value is the (normalised) supported value."""
+    if isinstance(claimed, bool) or not isinstance(claimed, (str, int, float)):
+        return False
+    if field in ("founded_year", "funding_total", "headcount_range"):
+        if not isinstance(claimed, str):
+            if field == "headcount_range":
+                return claimed >= 1 and _range_of(claimed) == value
+            return claimed == value
+        if field == "founded_year":
+            return str(value) in re.findall(r"(?<![0-9])[0-9]{4}(?![0-9])", claimed)
+        if field == "funding_total":
+            return value in _claim_numbers(claimed)
+        if "".join(claimed.replace(",", "").split()) == value:
+            return True
+        numbers = _claim_numbers(claimed)
+        return bool(numbers) and all(
+            n is not None and n >= 1 and _range_of(n) == value for n in numbers
+        )
+    if not isinstance(claimed, str):
+        return False
+    if field == "hq_city" and _loose(claimed.split(",")[0]) == _loose(value):
+        return True  # "Lisbon, Portugal" claims the city Lisbon
+    return _loose(claimed) == _loose(value)
+
+
 # ---------------------------------------------------------------- deciding a dossier
 
 def decide(domain, sources):
     """Fields of a dossier from evidence.
 
     `sources` is an ordered list of {"url", "text", "provider", "kind"}. A "page" text is
-    the full text a provider served for the page; a "claim" text is the excerpt of one
-    research citation. Only whole sentences are cited.
+    the full text a provider served for the page. A "claim" text is the excerpt of one
+    research citation, and the source also has the claim's "field" and "claimed_value":
+    it counts only for that field, and only when the excerpt supports that value. Only
+    whole sentences are cited.
     """
     # Provider answers are untrusted: a source without a URL and a text cites nothing.
     usable = [
@@ -448,37 +505,36 @@ def decide(domain, sources):
     claims = [s for s in usable if s["kind"] != "page"]
 
     page_sentences, served = {}, {}
-    candidates = []  # (url, excerpt, provider), page-derived first
+    candidates = []  # (url, excerpt, provider, claim or None), page-derived first
     for source in pages:
         url = source["url"]
         found = sentences(prose(source["text"]))
         page_sentences.setdefault(url, set()).update(found)
         served.setdefault(url, []).append(" ".join(source["text"].split()))
-        candidates.extend((url, s, source["provider"]) for s in found)
+        candidates.extend((url, s, source["provider"], None) for s in found)
     for source in claims:
         url = source["url"]
         text = _single_sentence(source["text"])
-        if text is None:
+        if text is None or source.get("field") not in FIELDS:
             continue
         # A claim cut out of a longer sentence, or out of the header, of a page we hold
         # is not a citation: read in place it may say something else.
         if text not in page_sentences.get(url, ()) and any(text in full for full in served.get(url, ())):
             continue
-        candidates.append((url, text, source["provider"]))
+        candidates.append((url, text, source["provider"], source))
 
     named = _name_patterns(domain)[1]
     support = {field: {} for field in FIELDS}  # field -> value -> {(url, excerpt): provider}
-    seen = set()
-    for url, text, provider in candidates:
-        if len(text) > MAX_EXCERPT or (url, text) in seen:
+    for url, text, provider, claim in candidates:
+        if len(text) > MAX_EXCERPT or not named.search(text):
             continue
-        seen.add((url, text))
-        if not named.search(text):
-            continue
-        for field in FIELDS:
+        for field in FIELDS if claim is None else (claim["field"],):
             value = _value_in(domain, field, text)
-            if value is not None:
-                support[field].setdefault(value, {})[(url, text)] = provider
+            if value is None:
+                continue
+            if claim is not None and not claim_matches(field, claim.get("claimed_value"), value):
+                continue
+            support[field].setdefault(value, {}).setdefault((url, text), provider)
 
     fields = {}
     for field in FIELDS:

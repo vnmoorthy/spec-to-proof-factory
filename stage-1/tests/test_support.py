@@ -227,20 +227,57 @@ class Decide(unittest.TestCase):
         sources = [page(text, url=None), page(text, url=""), page(None)]
         self.assertEqual(support.decide(D, sources)["founded_year"]["status"], "unknown")
 
-    def test_claims(self):
-        claim = page("Acme Robotics CEO: Sam Ortiz.", url="r", kind="claim")
-        self.assertEqual(support.decide(D, [claim])["ceo"]["value"], "Sam Ortiz")
-        bad = page("Sam Ortiz leads it.", url="r", kind="claim")
-        self.assertEqual(support.decide(D, [bad])["ceo"]["status"], "unknown")
+    def claim(self, text, field, claimed, url="r"):
+        return dict(page(text, url=url, kind="claim"), field=field, claimed_value=claimed)
+
+    def test_claim_counts_for_its_own_field_and_value(self):
+        text = "Acme Robotics CEO: Sam Ortiz."
+        fields = support.decide(D, [self.claim(text, "ceo", "Sam Ortiz")])
+        self.assertEqual(fields["ceo"]["value"], "Sam Ortiz")
+        self.assertEqual(fields["ceo"]["citations"],
+                         [{"url": "r", "excerpt": text, "provider": "nimble"}])
+        for source in (self.claim(text, "ceo", "Dana Ruiz"), self.claim(text, "ceo", None),
+                       self.claim(text, "hq_city", "Sam Ortiz"),
+                       page(text, url="r", kind="claim"),
+                       self.claim("Sam Ortiz leads it.", "ceo", "Sam Ortiz")):
+            self.assertEqual(support.decide(D, [source])["ceo"]["status"], "unknown")
+        both = "Acme Robotics CEO: Sam Ortiz, founded 2014."
+        fields = support.decide(D, [self.claim(both, "founded_year", 2014)])
+        self.assertEqual(fields["founded_year"]["value"], 2014)
+        self.assertEqual(fields["ceo"]["status"], "unknown")
+
+    def test_two_claims_may_share_an_excerpt(self):
+        text = "Acme Robotics, founded in 2014, is based in Lisbon."
+        fields = support.decide(D, [self.claim(text, "founded_year", "2014"),
+                                    self.claim(text, "hq_city", "Lisbon, Portugal")])
+        self.assertEqual((fields["founded_year"]["value"], fields["hq_city"]["value"]),
+                         (2014, "Lisbon"))
+
+    def test_claimed_values_in_any_spelling(self):
+        for claimed in (12000000, 12000000.0, "12000000", "12,000,000", "$12M", "12 million",
+                        "USD 12 million", "US$12m", "$12.0 million dollars", "12MM"):
+            self.assertTrue(support.claim_matches("funding_total", claimed, 12000000), claimed)
+        for claimed in (12, "$12", "13 million", True, None, [], "twelve"):
+            self.assertFalse(support.claim_matches("funding_total", claimed, 12000000), claimed)
+        for claimed in (120, "120", "51-200", "about 120 people", "100 - 150", "51 to 200"):
+            self.assertTrue(support.claim_matches("headcount_range", claimed, "51-200"), claimed)
+        for claimed in (0, 500, "201-500", "40-120", "many"):
+            self.assertFalse(support.claim_matches("headcount_range", claimed, "51-200"), claimed)
+        self.assertTrue(support.claim_matches("headcount_range", "10,001+", "10001+"))
+        self.assertTrue(support.claim_matches("headcount_range", "1,001-5,000", "1001-5000"))
+        self.assertTrue(support.claim_matches("founded_year", "in 2014", 2014))
+        self.assertFalse(support.claim_matches("founded_year", "2015", 2014))
+        self.assertTrue(support.claim_matches(
+            "legal_name", "acme  robotics Inc", "Acme Robotics, Inc."))
 
     def test_claim_cut_from_a_held_page_is_rejected(self):
-        held = page("It is false that Acme Robotics CEO: Sam Ortiz.", url="r")
-        header = page("Title: Acme Robotics CEO: Sam Ortiz.\n\nHello.", url="h")
+        cited = "Acme Robotics CEO: Sam Ortiz."
+        held = page("It is false that " + cited, url="r")
+        header = page("Title: " + cited + "\n\nHello.", url="h")
         for source in (held, header):
-            claim = page("Acme Robotics CEO: Sam Ortiz.", url=source["url"], kind="claim")
+            claim = self.claim(cited, "ceo", "Sam Ortiz", url=source["url"])
             fields = support.decide(D, [claim, source])
-            cited = [c["excerpt"] for c in fields["ceo"]["citations"]]
-            self.assertNotIn("Acme Robotics CEO: Sam Ortiz.", cited)
+            self.assertNotIn(cited, [c["excerpt"] for c in fields["ceo"]["citations"]])
 
 
 if __name__ == "__main__":

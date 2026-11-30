@@ -184,7 +184,7 @@ def g_idem():
     n = len(log()); exp(c.post(f"/dossiers/{dom}/refresh", headers={**a, "Idempotency-Key": k}), 202, label="same key other path"); wait(a, dom); ck(len(log()) > n, "refresh calls"); m = len(log())
     r = c.post(f"/dossiers/{dom}/refresh", headers={**a, "Idempotency-Key": k}, content=b"\xff garbage"); exp(r, 200, label="refresh replay"); ck(r.json()["state"] == "building", "refresh replay body", r.text); time.sleep(.5); ck(len(log()) == m, "replay made calls")
     exp(c.post("/dossiers/ACME-robotics.test/refresh", headers={**a, "Idempotency-Key": k}), 202, label="path case is different request"); wait(a, dom)
-    exp(c.post("/dossiers/acme%2Drobotics.test/refresh", headers={**a, "Idempotency-Key": k}), None or 202 if False else c.post("/dossiers/acme%2Drobotics.test/refresh", headers={**a, "Idempotency-Key": k}).status_code); wait(a, dom)
+    r = c.post("/dossiers/acme%2Drobotics.test/refresh", headers={**a, "Idempotency-Key": k}); exp(r, 202, label="raw path differs"); wait(a, dom)
     exp(post(a, "bad", "f1"), 422); exp(post(a, "other.test", "f1"), 202, label="key reusable after 4xx"); exp(c.post("/dossiers/nodos.test/refresh", headers={**a, "Idempotency-Key": "f2"}), 404); post(a, "nodos.test", "f3"); exp(c.post("/dossiers/nodos.test/refresh", headers={**a, "Idempotency-Key": "f2"}), 202, label="refresh key reusable after 404")
     wait(a, "other.test"); wait(a, "nodos.test")
     async def burst():

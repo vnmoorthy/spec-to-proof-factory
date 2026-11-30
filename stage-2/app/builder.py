@@ -29,15 +29,21 @@ RENDER = EXTRACT_COST["nimble"]
 DEAD_AFTER = 3           # lost calls in a row after which a provider is left alone, if there is another
 EXACT_LOST_LIMIT = {"nimble": 2, "tavily": 1}  # lost exact-domain searches before giving up on one
 
-# With the exact-domain search, eight units of search; the rest of the budget reads pages.
+# With the exact-domain search, thirteen units of search; the rest of the budget reads pages.
+# Two queries a field, between them using every statement phrase of Appendix A.3.
 FIELD_QUERIES = (
-    "{name} legal name registered company",
-    "{name} headquarters headquartered in city",
+    "{name} legal name registered name legal entity",
+    "{name} name of record registered as registered company",
+    "{name} headquarters in headquartered in head office in",
+    "{name} based in registered office in registered seat in",
     "{name} CEO chief executive officer",
-    "{name} founded year established",
+    "{name} leadership chief executive",
+    "{name} founded established",
+    "{name} founding incorporated",
     "{name} employees headcount staff",
-    "{name} funding raised investment",
-    "{domain} company about",
+    "{name} employs people workforce",
+    "{name} funding raised",
+    "{name} invested investment",
 )
 
 _gateway: Gateway | None = None

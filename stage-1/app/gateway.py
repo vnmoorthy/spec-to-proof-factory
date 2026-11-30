@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import os
 import re
+import warnings
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
@@ -38,6 +40,9 @@ EXTRACT_COST = {"nimble": 1, "tavily": 2}
 RESEARCH_COST = 25
 # An extract answered with one of these says there is no page for the URL: it is not a refusal.
 NO_PAGE_STATUSES = frozenset({404, 410})  # RUL-13
+
+# The SDK's union models warn when WebRouter serialises a structured answer; claims are read raw.
+warnings.filterwarnings("ignore", message="Pydantic serializer warnings")
 
 _CAPTURE: ContextVar[list | None] = ContextVar("dossier_capture", default=None)
 
@@ -157,10 +162,14 @@ def claimed_field(path) -> str | None:
     return None
 
 
-def research_claims(response) -> list:
-    """Every excerpt of every claim the run answered with, as served, with what it claims."""
+def research_claims(answers: list) -> list:
+    """Every excerpt of every claim in the raw answers of a run, with what it claims."""
     claims = []
-    for payload in _list(response.raw):
+    for answer in answers:
+        try:
+            payload = json.loads(answer.get("body") or "")
+        except (ValueError, RecursionError):
+            continue
         output = _dict(_dict(payload).get("output"))
         content = _dict(output.get("content"))
         for claim in _list(_dict(output.get("trust")).get("claims")):
@@ -170,7 +179,7 @@ def research_claims(response) -> list:
                 for excerpt in _list(_dict(cited).get("excerpts")):
                     if name and url and _text(excerpt):
                         claims.append({"url": url, "text": excerpt, "provider": "nimble",
-                                       "field": name, "value": content.get(name)})
+                                       "field": name, "claimed_value": content.get(name)})
     return claims
 
 
@@ -219,7 +228,7 @@ class Gateway:
             await client.aclose()
         self._clients, self._router = [], None
 
-    async def _send(self, ledger: Ledger, seq: int, call):
+    async def _send(self, ledger: Ledger, seq: int, call, keep: list | None = None):
         """Run one exchange: (value, None, None) or (None, failure, last HTTP status)."""
         sink: list = []
         try:
@@ -244,6 +253,8 @@ class Gateway:
             _CAPTURE.reset(token)
             ledger.slowest = max(ledger.slowest, loop.time() - started)
             ledger.note(seq, sink)
+            if keep is not None:
+                keep.extend(sink)
 
     async def search(self, ledger: Ledger, provider: str, query: str, depth: str) -> Result:
         request = {"query": query, "search_depth": depth, "max_results": MAX_RESULTS}
@@ -303,7 +314,8 @@ class Gateway:
             async def start():
                 return await self.router().submit_research(query, provider="nimble", output_schema=schema)
 
-            job, failed, _ = await self._send(ledger, seq, start)
+            answers: list = []
+            job, failed, _ = await self._send(ledger, seq, start, answers)
             if failed:
                 outcome = failed
                 return Result(outcome)
@@ -313,7 +325,7 @@ class Gateway:
                     outcome = "abandoned"
                     return Result(outcome)
                 await asyncio.sleep(pause())
-                latest, failed, _ = await self._send(ledger, seq, job.astatus)
+                latest, failed, _ = await self._send(ledger, seq, job.astatus, answers)
                 if failed:
                     failures += 1
                     if failures >= 5:
@@ -324,7 +336,7 @@ class Gateway:
             if progress.state != "completed" or progress.response is None:
                 outcome = "run_failed"
                 return Result(outcome)
-            claims = research_claims(progress.response)
+            claims = research_claims(answers)
             outcome = "ok"
             return Result("ok", claims=claims)
         finally:

@@ -439,8 +439,13 @@ def decide(domain, sources):
     the full text a provider served for the page; a "claim" text is the excerpt of one
     research citation. Only whole sentences are cited.
     """
-    pages = [s for s in sources if s["kind"] == "page"]
-    claims = [s for s in sources if s["kind"] != "page"]
+    # Provider answers are untrusted: a source without a URL and a text cites nothing.
+    usable = [
+        s for s in sources
+        if isinstance(s.get("url"), str) and s["url"] and isinstance(s.get("text"), str)
+    ]
+    pages = [s for s in usable if s["kind"] == "page"]
+    claims = [s for s in usable if s["kind"] != "page"]
 
     page_sentences, served = {}, {}
     candidates = []  # (url, excerpt, provider), page-derived first
@@ -465,7 +470,7 @@ def decide(domain, sources):
     support = {field: {} for field in FIELDS}  # field -> value -> {(url, excerpt): provider}
     seen = set()
     for url, text, provider in candidates:
-        if not url or len(text) > MAX_EXCERPT or (url, text) in seen:
+        if len(text) > MAX_EXCERPT or (url, text) in seen:
             continue
         seen.add((url, text))
         if not named.search(text):

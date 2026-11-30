@@ -222,6 +222,11 @@ class Decide(unittest.TestCase):
         long = "Acme Robotics was founded in 2014 " + "x" * 500 + "."
         self.assertEqual(support.decide(D, [page(long)])["founded_year"]["status"], "unknown")
 
+    def test_unusable_sources_are_ignored(self):
+        text = "Acme Robotics was founded in 2014."
+        sources = [page(text, url=None), page(text, url=""), page(None)]
+        self.assertEqual(support.decide(D, sources)["founded_year"]["status"], "unknown")
+
     def test_claims(self):
         claim = page("Acme Robotics CEO: Sam Ortiz.", url="r", kind="claim")
         self.assertEqual(support.decide(D, [claim])["ceo"]["value"], "Sam Ortiz")

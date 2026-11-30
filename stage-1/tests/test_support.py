@@ -270,14 +270,17 @@ class Decide(unittest.TestCase):
         self.assertTrue(support.claim_matches(
             "legal_name", "acme  robotics Inc", "Acme Robotics, Inc."))
 
-    def test_claim_cut_from_a_held_page_is_rejected(self):
+    def test_claim_on_a_held_page_must_occur_in_its_prose(self):
         cited = "Acme Robotics CEO: Sam Ortiz."
-        held = page("It is false that " + cited, url="r")
-        header = page("Title: " + cited + "\n\nHello.", url="h")
-        for source in (held, header):
-            claim = self.claim(cited, "ceo", "Sam Ortiz", url=source["url"])
-            fields = support.decide(D, [claim, source])
-            self.assertNotIn(cited, [c["excerpt"] for c in fields["ceo"]["citations"]])
+        claim = self.claim(cited, "ceo", "Sam Ortiz")
+        for text in ("Title: " + cited + "\n\nHello.", "Hello."):
+            fields = support.decide(D, [claim, page(text, url="r")])
+            self.assertEqual(fields["ceo"]["status"], "unknown", text)
+        for text in ("As listed: " + cited, "Title: x\n\nStaff.\nAcme  Robotics CEO:\nSam Ortiz."):
+            fields = support.decide(D, [claim, page(text, url="r")])
+            self.assertIn(cited, [c["excerpt"] for c in fields["ceo"]["citations"]], text)
+        elsewhere = page("Hello.", url="other")
+        self.assertEqual(support.decide(D, [claim, elsewhere])["ceo"]["value"], "Sam Ortiz")
 
 
 if __name__ == "__main__":

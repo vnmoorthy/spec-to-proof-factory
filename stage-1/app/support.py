@@ -493,8 +493,8 @@ def decide(domain, sources):
     `sources` is an ordered list of {"url", "text", "provider", "kind"}. A "page" text is
     the full text a provider served for the page. A "claim" text is the excerpt of one
     research citation, and the source also has the claim's "field" and "claimed_value":
-    it counts only for that field, and only when the excerpt supports that value. Only
-    whole sentences are cited.
+    it counts only for that field, and only when the excerpt supports that value. From
+    pages, only whole sentences are cited.
     """
     # Provider answers are untrusted: a source without a URL and a text cites nothing.
     usable = [
@@ -504,22 +504,21 @@ def decide(domain, sources):
     pages = [s for s in usable if s["kind"] == "page"]
     claims = [s for s in usable if s["kind"] != "page"]
 
-    page_sentences, served = {}, {}
+    held = {}  # url -> the collapsed prose of each gathered page
     candidates = []  # (url, excerpt, provider, claim or None), page-derived first
     for source in pages:
         url = source["url"]
-        found = sentences(prose(source["text"]))
-        page_sentences.setdefault(url, set()).update(found)
-        served.setdefault(url, []).append(" ".join(source["text"].split()))
-        candidates.extend((url, s, source["provider"], None) for s in found)
+        body = prose(source["text"])
+        held.setdefault(url, []).append(" ".join(body.split()))
+        candidates.extend((url, s, source["provider"], None) for s in sentences(body))
     for source in claims:
         url = source["url"]
         text = _single_sentence(source["text"])
         if text is None or source.get("field") not in FIELDS:
             continue
-        # A claim cut out of a longer sentence, or out of the header, of a page we hold
-        # is not a citation: read in place it may say something else.
-        if text not in page_sentences.get(url, ()) and any(text in full for full in served.get(url, ())):
+        # An excerpt is judged as delivered, but when we hold the page it must occur
+        # in that page's prose: neither invented nor taken from the header.
+        if url in held and not any(text in body for body in held[url]):
             continue
         candidates.append((url, text, source["provider"], source))
 

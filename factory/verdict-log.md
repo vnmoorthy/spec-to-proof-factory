@@ -9,3 +9,4 @@ Process skips (time limit, dispatch rule): ledger acceptance criteria are per se
 | 13:56 | W1 | e065f5d (merged a76bfd6) | REJECT D2, D3 | D2 §8: 10 s bound exceeded (10.5 s) with slow research + no-page extracts; D3 §4: exact-domain search not retried after 5 errors | | |
 | 13:56 | W1+W2 | a76bfd6 | harness default mode 122 passed (checks/s1-01-merge-e065f5d-3e07385) | not isolated | | |
 | 14:1x | W1 | 2ea4d92 | adversary A1 residual (11.86 s), T1 Tavily-only, R1 recall | fixes routed to core with wide plan | | |
+| 14:14 | W4 | 57651d0 | adversary correction: plans.py measures found counts and units, not value correctness; plan ordering rests on those | | | |

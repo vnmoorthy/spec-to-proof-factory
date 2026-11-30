@@ -149,7 +149,7 @@ def g_http():
     exp(c.get("/dossiers/zzz.test", headers=h), 404, "not_found"); exp(c.get("/dossiers/zzz", headers=h), 422); exp(c.get("/dossiers/a.test"), 401); exp(c.get("/dossiers"), 401)
     for p in ("%20A.TEST.%20", "www.a.test", "A.test"): exp(c.get("/dossiers/" + p, headers=h), 200)
     for p in ("a.test%2Fb", "%00", "%ff.test", "..%2f", "a%20b.test", "https:%2F%2Fa.test"): r = c.get("/dossiers/" + p, headers=h); ck(r.status_code in (404, 422) and code(r), "path " + p, r.status_code, r.text)
-    for a in ("Bearer", "Bearer ", "bearer x", "Basic abc", "Bearer \xe9".encode("latin1"), "Bearer a b", "x"): exp(c.get("/dossiers", headers={"Authorization": a}), 401, "unauthenticated", f"auth {a!r}")
+    for a in ("Bearer", "Bearer  x", "bearer x", "Basic abc", "Bearer \xe9".encode("latin1"), "Bearer a b", "x"): exp(c.get("/dossiers", headers={"Authorization": a}), 401, "unauthenticated", f"auth {a!r}")
     for q, st in [("limit=0", 422), ("limit=201", 422), ("limit=1", 200), ("limit=200", 200), ("limit=+4", 422), ("limit=%2B4", 422), ("limit=4.0", 422), ("limit=1e1", 422), ("limit=", 422), ("limit=abc", 422), ("limit=-1", 422), ("limit=%D9%A3", 422), ("limit=%EF%BC%91", 422), ("limit=1_0", 422), ("limit=%201", 422), ("offset=-1", 422), ("offset=" + "9" * 30, 200), ("offset=" + "9" * 5000, None), ("offset=x", 422), ("offset=%C2%B2", 422), ("offset=0", 200), ("q=", 200), ("q=%ff", 200), ("q=%00", 200), ("zz=1&limit=5", 200)]:
         r = c.get("/dossiers?" + q, headers=h); ck(r.status_code == st if st else r.status_code < 500, f"query {q[:40]}", r.status_code, r.text)
     for m, p in [("PUT", "/dossiers"), ("DELETE", "/dossiers/a.test"), ("GET", "/nope"), ("GET", "/auth/login"), ("POST", "/health"), ("GET", "/_test/reset"), ("PATCH", "/")]:

@@ -22,5 +22,5 @@ Base: main e014989 (stage-2/ is an unchanged copy of stage-1/). Work only in sta
 
 ## Rulings added (verifier's points, all accepted)
 - RUL-25 (import kinds): listed `Kind` header in the stage-1 page text, else null; `Published` likewise, else null. Nothing inferred from the URL. Import claims: a research excerpt that passed RUL-3(b)/15 gives a candidate keyed (url, value), provider as the recorded provider, unless the page text already gives that pair; the build used is found by summing charged units up to `spent_units`, the last answered one; `retrieved_at` = `researched_at`.
-- RUL-24 for builds: cited pages are rendered like any other; a supported claim whose page could not be read gives one candidate.
+- RUL-24 for builds (restored as first written; verifier quote "a citation's excerpt must appear in the page's text"): no candidate from a claim whose page was not read.
 - 429 wait is measured from when the 429 was answered, per identity; the 0.2 s retry only for other statuses.

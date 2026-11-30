@@ -13,6 +13,7 @@ SUF = ["Inc.","Corp.","LLC","LLP","L.P.","Ltd","Limited","Pty Ltd","plc","PLC","
 FIELDS = list(PH)
 def bound(s,a,b): return (a==0 or not al(s[a-1])) and (b==len(s) or not al(s[b]))
 def find(s, phrase):
+    if phrase.lower() not in s.lower(): return []
     out=[]; p=phrase.lower(); n=len(p)
     for i in range(len(s)-n+1):
         if s[i:i+n].lower()==p and bound(s,i,i+n): out.append((i,i+n))

@@ -188,7 +188,8 @@ class Store:
 
     def open_call(self, domain: str, epoch: int, number: int, provider: str, operation: str,
                   request: dict, units: int):
-        """Write-ahead record of a provider call; its full cost is charged now (§9).
+        """Write-ahead record of a provider call, reserving its full cost (§9).
+        `spent_units` moves when the call is settled by close_call, so it never falls (RUL-7).
         None when the build is stale: the call must not be made (RUL-9)."""
         if not self._live(domain, epoch, number):
             return None
@@ -200,14 +201,13 @@ class Store:
             "operation": operation,
             "request": copy.deepcopy(request),
             "reserved_units": units,
-            "charged_units": units,
+            "charged_units": 0,
             "started_at": self.now_text(),
             "ended_at": None,
             "outcome": "in_flight",
             "attempts": [],
         }
         self._journal.append(record)
-        self._dossiers[domain]["spent_units"] += units
         return record["seq"]
 
     def note_response(self, epoch: int, seq: int, raw: dict) -> None:
@@ -223,9 +223,9 @@ class Store:
             return
         record["outcome"] = outcome
         record["ended_at"] = self.now_text()
-        if refund:
-            self._dossiers[record["domain"]]["spent_units"] -= record["charged_units"]
-            record["charged_units"] = 0
+        if not refund:
+            record["charged_units"] = record["reserved_units"]
+            self._dossiers[record["domain"]]["spent_units"] += record["charged_units"]
 
     def journal(self, domain: str | None = None) -> list:
         return copy.deepcopy([r for r in self._journal if domain is None or r["domain"] == domain])
@@ -257,6 +257,7 @@ class Store:
         for record in journal:
             if record["ended_at"] is None:
                 record["outcome"] = "unobserved"
+                record["charged_units"] = record["reserved_units"]
                 record["ended_at"] = record["started_at"]
         return {
             "track": TRACK,

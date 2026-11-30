@@ -1,0 +1,331 @@
+"""The single gateway to the providers; the only module that imports ``web_router``.
+
+Each call is recorded and its full cost reserved before it is sent (§9), every raw
+HTTP answer is retained, and the reservation is settled by what was observed:
+
+* the provider refused with an error status: costs nothing;
+* no answer arrived (timeout, connection failure, cancellation): stays charged;
+* an extract answered with no page: stays charged.
+
+No SDK or router retry is enabled, so one recorded call is one request that bills.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import os
+import re
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from urllib.parse import urlsplit
+
+import httpx
+from nimble_python import AsyncNimble
+from web_router import AsyncWebRouter, ConfigurationError, UnsupportedParameterError
+
+from .store import FIELDS
+
+BUDGET = 80
+CALL_TIMEOUT = 60.0  # at least 30 s for a live call (§8, RUL-14)
+LIVE_HOST = "sdk.nimbleway.com"
+MAX_RESULTS = 10
+SEARCH_COST = {
+    ("nimble", "lite"): 1, ("nimble", "fast"): 5, ("nimble", "deep"): 15,
+    ("tavily", "lite"): 8, ("tavily", "fast"): 16, ("tavily", "deep"): 16,
+}
+EXTRACT_COST = {"nimble": 1, "tavily": 2}
+RESEARCH_COST = 25
+# An extract answered with one of these says there is no page for the URL: it is not a refusal.
+NO_PAGE_STATUSES = frozenset({404, 410})  # RUL-13
+
+_CAPTURE: ContextVar[list | None] = ContextVar("dossier_capture", default=None)
+
+
+async def _retain(response: httpx.Response) -> None:
+    """Keep the answer exactly as received. Request headers carry the key and are left out."""
+    sink = _CAPTURE.get()
+    if sink is None:
+        return
+    body = await response.aread()
+    record = {
+        "method": response.request.method,
+        "url": str(response.request.url),
+        "request_body": response.request.content.decode("utf-8", "replace"),
+        "status": response.status_code,
+        "headers": [[name, value] for name, value in response.headers.multi_items()],
+    }
+    try:
+        record["body"] = body.decode("utf-8")
+    except UnicodeDecodeError:
+        record["body_base64"] = base64.b64encode(body).decode("ascii")
+    sink.append(record)
+
+
+class Ledger:
+    """One build's spending, and its write-ahead record in the store."""
+
+    def __init__(self, store, domain: str, epoch: int, number: int, budget: int = BUDGET) -> None:
+        self.store, self.domain, self.epoch, self.number = store, domain, epoch, number
+        self.budget = budget
+        self.spent = 0
+        self.slowest = 0.0  # longest wait for any answer, in seconds
+        self._reserved: dict[int, int] = {}
+
+    @property
+    def stale(self) -> bool:
+        return self.store.epoch != self.epoch
+
+    @property
+    def left(self) -> int:
+        return self.budget - self.spent
+
+    def reserve(self, provider: str, operation: str, request: dict, units: int):
+        """The call's record number, or None: over budget or stale, so do not call."""
+        if self.spent + units > self.budget:
+            return None
+        seq = self.store.open_call(self.domain, self.epoch, self.number, provider, operation, request, units)
+        if seq is not None:
+            self.spent += units
+            self._reserved[seq] = units
+        return seq
+
+    def note(self, seq: int, answers: list) -> None:
+        for raw in answers:
+            self.store.note_response(self.epoch, seq, raw)
+
+    def settle(self, seq: int, outcome: str) -> None:
+        units = self._reserved.pop(seq, None)
+        if units is None:
+            return
+        refund = outcome in ("refused", "not_sent")
+        if refund:
+            self.spent -= units
+        self.store.close_call(self.epoch, seq, outcome, refund=refund)
+
+
+@dataclass
+class Result:
+    # ok | refused | no_page | unobserved | bad_answer | not_sent | skipped
+    status: str
+    urls: list = field(default_factory=list)    # search: [{"url", "title", "snippet"}]
+    pages: list = field(default_factory=list)   # full text: [{"url", "text", "provider"}]
+    claims: list = field(default_factory=list)  # research: [{"url", "text", "provider"}]
+
+    @property
+    def ok(self) -> bool:
+        return self.status == "ok"
+
+
+def _failure(exc: BaseException, sink: list) -> str:
+    if sink:
+        return "refused" if sink[-1]["status"] >= 400 else "bad_answer"
+    if isinstance(exc, (ConfigurationError, UnsupportedParameterError, ValueError)):
+        return "not_sent"
+    return "unobserved"
+
+
+def _text(value) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def _search_result(provider: str, depth: str, response) -> Result:
+    urls = [{"url": r.url, "title": r.title or "", "snippet": r.content or ""}
+            for r in response.results if r.url]
+    pages = []
+    if depth == "deep":  # only a full page is evidence; a snippet never is (RUL-3)
+        body_field = "content" if provider == "nimble" else "raw_content"
+        for item in (response.raw or {}).get("results") or []:
+            if isinstance(item, dict) and item.get("url") and _text(item.get(body_field)):
+                pages.append({"url": item["url"], "text": item[body_field], "provider": provider})
+    return Result("ok", urls=urls, pages=pages)
+
+
+def _dict(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _list(value) -> list:
+    return value if isinstance(value, list) else []
+
+
+def claimed_field(path) -> str | None:
+    """The field a claim's path (``ceo``, ``$.ceo``, ``/ceo/0`` ...) names."""
+    for token in re.split(r"[^A-Za-z_]+", _text(path)):
+        if token in FIELDS:
+            return token
+    return None
+
+
+def research_claims(response) -> list:
+    """Every excerpt of every claim the run answered with, as served, with what it claims."""
+    claims = []
+    for payload in _list(response.raw):
+        output = _dict(_dict(payload).get("output"))
+        content = _dict(output.get("content"))
+        for claim in _list(_dict(output.get("trust")).get("claims")):
+            name = claimed_field(_dict(claim).get("path"))
+            for cited in _list(_dict(claim).get("citations")):
+                url = _text(_dict(cited).get("url"))
+                for excerpt in _list(_dict(cited).get("excerpts")):
+                    if name and url and _text(excerpt):
+                        claims.append({"url": url, "text": excerpt, "provider": "nimble",
+                                       "field": name, "value": content.get(name)})
+    return claims
+
+
+class Gateway:
+    def __init__(self, env=None, transport=None) -> None:
+        self._transport = transport  # tests only: an httpx transport standing in for the providers
+        env = os.environ if env is None else env
+        self._env = env
+        base = env.get("NIMBLE_BASE_URL") or ""
+        self.live = not base or urlsplit(base).hostname == LIVE_HOST
+        self.tavily = bool(env.get("TAVILY_API_KEY") and env.get("TAVILY_BASE_URL"))
+        self.call_timeout = CALL_TIMEOUT
+        self._router = None
+        self._clients: list = []
+
+    def _client(self) -> httpx.AsyncClient:
+        client = httpx.AsyncClient(
+            transport=self._transport,
+            event_hooks={"response": [_retain]},
+            limits=httpx.Limits(max_connections=1000, max_keepalive_connections=100),
+            timeout=self.call_timeout,
+            follow_redirects=True,
+        )
+        self._clients.append(client)
+        return client
+
+    def router(self) -> AsyncWebRouter:
+        if self._router is None:
+            nimble = AsyncNimble(
+                api_key=self._env.get("NIMBLE_API_KEY"),
+                base_url=self._env.get("NIMBLE_BASE_URL") or None,
+                max_retries=0,
+                timeout=self.call_timeout,
+                http_client=self._client(),
+            )
+            config = {"nimble": {"async_client": nimble}}
+            if self.tavily:
+                config["tavily"] = {"api_base_url": self._env["TAVILY_BASE_URL"],
+                                    "api_key": self._env["TAVILY_API_KEY"], "client": self._client()}
+            self._router = AsyncWebRouter("nimble", provider_config=config,
+                                          hop_timeout=False, timeout_cooldown=False)
+        return self._router
+
+    async def aclose(self) -> None:
+        for client in self._clients:
+            await client.aclose()
+        self._clients, self._router = [], None
+
+    async def _send(self, ledger: Ledger, seq: int, call):
+        """Run one exchange: (value, None, None) or (None, failure, last HTTP status)."""
+        sink: list = []
+        try:
+            self.router()
+        except Exception as exc:  # misconfigured: nothing was sent
+            ledger.note(seq, [{"error": f"{type(exc).__name__}: {exc}"[:2000]}])
+            return None, "not_sent", None
+        token = _CAPTURE.set(sink)
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        try:
+            value = await asyncio.wait_for(call(), self.call_timeout + 3)
+            return value, None, None
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # a provider failure never leaves a build (§5)
+            status = _failure(exc, sink)
+            code = sink[-1]["status"] if sink else None
+            sink.append({"error": f"{type(exc).__name__}: {exc}"[:2000]})
+            return None, status, code
+        finally:
+            _CAPTURE.reset(token)
+            ledger.slowest = max(ledger.slowest, loop.time() - started)
+            ledger.note(seq, sink)
+
+    async def search(self, ledger: Ledger, provider: str, query: str, depth: str) -> Result:
+        request = {"query": query, "search_depth": depth, "max_results": MAX_RESULTS}
+        seq = ledger.reserve(provider, "search", request, SEARCH_COST[(provider, depth)])
+        if seq is None:
+            return Result("skipped")
+        outcome = "unobserved"
+        try:
+            async def call():
+                response = await self.router().search(
+                    query, provider=provider, search_depth=depth, max_results=MAX_RESULTS,
+                    timeout=self.call_timeout, data_apis=False)
+                return _search_result(provider, depth, response)
+
+            result, failed, _ = await self._send(ledger, seq, call)
+            outcome = failed or "ok"
+            return result or Result(outcome)
+        finally:
+            ledger.settle(seq, outcome)
+
+    async def extract(self, ledger: Ledger, provider: str, url: str) -> Result:
+        seq = ledger.reserve(provider, "extract", {"url": url, "format": "markdown"}, EXTRACT_COST[provider])
+        if seq is None:
+            return Result("skipped")
+        outcome = "unobserved"
+        try:
+            async def call():
+                response = await self.router().extract(
+                    url, provider=provider, format="markdown",
+                    timeout=self.call_timeout, data_apis=False)
+                pages = [{"url": d.url or url, "text": d.content, "provider": provider}
+                         for d in response.documents if d.content]
+                return Result("ok" if pages else "no_page", pages=pages)
+
+            result, failed, code = await self._send(ledger, seq, call)
+            if failed is None:
+                outcome = result.status
+                return result
+            # An answer saying there is no page is charged, "whatever status says so" (§9).
+            no_page = failed == "bad_answer" or (failed == "refused" and code in NO_PAGE_STATUSES)
+            outcome = "no_page" if no_page else failed
+            return Result(outcome)
+        finally:
+            ledger.settle(seq, outcome)
+
+    async def research(self, ledger: Ledger, query: str, schema: dict, pause, give_up) -> Result:
+        """Start one Nimble run and poll it until it ends or ``give_up()`` is true.
+
+        Only the start is billed; polling is free. ``pause()`` is the wait between polls.
+        """
+        request = {"query": query, "output_schema": schema}
+        seq = ledger.reserve("nimble", "research", request, RESEARCH_COST)
+        if seq is None:
+            return Result("skipped")
+        outcome = "unobserved"
+        try:
+            async def start():
+                return await self.router().submit_research(query, provider="nimble", output_schema=schema)
+
+            job, failed, _ = await self._send(ledger, seq, start)
+            if failed:
+                outcome = failed
+                return Result(outcome)
+            progress, failures = job.progress, 0
+            while progress.state not in ("completed", "failed", "cancelled"):
+                if ledger.stale or give_up():
+                    outcome = "abandoned"
+                    return Result(outcome)
+                await asyncio.sleep(pause())
+                latest, failed, _ = await self._send(ledger, seq, job.astatus)
+                if failed:
+                    failures += 1
+                    if failures >= 5:
+                        outcome = "poll_failed"
+                        return Result(outcome)
+                else:
+                    progress, failures = latest, 0
+            if progress.state != "completed" or progress.response is None:
+                outcome = "run_failed"
+                return Result(outcome)
+            claims = research_claims(progress.response)
+            outcome = "ok"
+            return Result("ok", claims=claims)
+        finally:
+            ledger.settle(seq, outcome)

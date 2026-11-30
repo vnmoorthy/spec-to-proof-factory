@@ -1,7 +1,7 @@
-"""Background builds (§8): gather evidence within 80 units, then decide the six fields.
+"""Background builds (§8): gather evidence within 80 units, then select the six fields.
 
-Only full page text (extract, deep search) and research claim excerpts are evidence
-(RUL-3); ``lite`` snippets are used to choose which URLs to read.
+Evidence is page text as a browser shows it: Nimble's rendered extract (RUL-20). Searches
+and the research run say which pages to read.
 """
 
 from __future__ import annotations
@@ -9,8 +9,8 @@ from __future__ import annotations
 import asyncio
 import logging
 
-from . import support
-from .gateway import EXTRACT_COST, SEARCH_COST, Gateway, Ledger
+from . import select, support
+from .gateway import EXTRACT_COST, Gateway, Ledger
 
 log = logging.getLogger("dossier.builder")
 
@@ -23,31 +23,20 @@ SLOW_RESEARCH_END = 90.0
 LIVE_RESEARCH_END = 240.0
 LAST_CALL = 230.0        # no new call after this; one made here still waits over 30 s
 HARD_END = 270.0         # every build has ended well before 300 s
-CLAIM_RESERVE = 6        # units held back to read pages that only research cites
+CITED_RENDERS = 6        # page reads held back for the pages research cites
+FAST_CITED_WAIT = 5.5    # a fast build releases them if research is not done by now
+RENDER = EXTRACT_COST["nimble"]
 DEAD_AFTER = 3           # lost calls in a row after which a provider is left alone, if there is another
 EXACT_LOST_LIMIT = {"nimble": 2, "tavily": 1}  # lost exact-domain searches before giving up on one
 
-# The first round: many cheap searches, so pages found for only one wording are found too.
-# The words are those of the statement phrases (Appendix A.3).
+# With the exact-domain search, eight units of search; the rest of the budget reads pages.
 FIELD_QUERIES = (
     "{name} legal name registered company",
-    "{name} registered name legal entity",
-    "{name} name of record registered as",
     "{name} headquarters headquartered in city",
-    "{name} head office based in",
-    "{name} registered office registered seat",
     "{name} CEO chief executive officer",
-    "{name} chief executive",
-    "{name} leadership CEO",
     "{name} founded year established",
-    "{name} founding incorporated",
-    "{name} established history",
     "{name} employees headcount staff",
-    "{name} employs people",
-    "{name} workforce team size",
     "{name} funding raised investment",
-    "{name} invested investment",
-    "{name} raised round investors",
     "{domain} company about",
 )
 
@@ -75,7 +64,8 @@ def start(store, domain: str, epoch: int) -> None:
     claim = store.claim_build(domain, epoch)
     if claim is None:
         return
-    task = asyncio.get_running_loop().create_task(Build(gateway(), store, domain, epoch, claim["number"]).run())
+    build = Build(gateway(), store, domain, epoch, claim["number"], claim["started_at"])
+    task = asyncio.get_running_loop().create_task(build.run())
     _tasks.add(task)
     task.add_done_callback(_tasks.discard)
 
@@ -124,8 +114,9 @@ def rank_urls(domain: str, results: list) -> list:
 
 
 class Build:
-    def __init__(self, gate: Gateway, store, domain: str, epoch: int, number: int) -> None:
+    def __init__(self, gate: Gateway, store, domain: str, epoch: int, number: int, at: str) -> None:
         self.gate, self.store, self.domain, self.epoch, self.number = gate, store, domain, epoch, number
+        self.at = at  # the build's time: every candidate's retrieved_at
         self.ledger = Ledger(store, domain, epoch, number)
         self.succeeded = False
         self.pages: dict = {}   # (url, provider, text) -> page
@@ -133,9 +124,6 @@ class Build:
         self.order: dict = {}   # url -> preference, for a deterministic source order
         self.tried: set = set()
         self.began = 0.0
-        self.found_by: dict = {}   # url -> queries whose results named it
-        self.deep_used: set = set()
-        self.deep_covered: set = set()
         self.exact_open = True     # no exact-domain search answered or given up yet
         self.exact_lost = {"nimble": 0, "tavily": 0}
         self.lost_run = {"nimble": 0, "tavily": 0}  # lost calls in a row
@@ -143,22 +131,26 @@ class Build:
     def elapsed(self) -> float:
         return asyncio.get_running_loop().time() - self.began
 
+    def working(self) -> float:
+        """Elapsed time less the time spent waiting out 429 answers, which §8's bound excludes."""
+        return self.elapsed() - self.ledger.paused(asyncio.get_running_loop().time())
+
     def fast(self) -> bool:
         """Not live, and every answer, given or awaited, quick enough for the 10 s bound to apply."""
         return (not self.gate.live and self.ledger.slowest <= FAST_ANSWER
                 and self.ledger.waiting(asyncio.get_running_loop().time()) <= FAST_ANSWER)
 
     def may_call(self) -> bool:
-        last = FAST_LAST_CALL if self.fast() else LAST_CALL
-        return not self.ledger.stale and self.elapsed() < last
+        if self.ledger.stale or self.elapsed() >= LAST_CALL:
+            return False
+        return not self.fast() or self.working() < FAST_LAST_CALL
 
     async def run(self) -> None:
         self.began = asyncio.get_running_loop().time()
         work = asyncio.ensure_future(self.gather())
         try:
             while not (await asyncio.wait({work}, timeout=0.1))[0]:
-                elapsed = self.elapsed()
-                if elapsed >= HARD_END or (elapsed >= FAST_HARD_END and self.fast()):
+                if self.elapsed() >= HARD_END or (self.working() >= FAST_HARD_END and self.fast()):
                     break
         finally:
             if not work.done():
@@ -173,7 +165,7 @@ class Build:
         ready = self.succeeded
         if ready and not self.ledger.stale:
             try:  # off the event loop: large pages take a while, and requests must not wait
-                fields = await asyncio.to_thread(support.decide, self.domain, self.sources())
+                fields = await asyncio.to_thread(select.assemble, self.domain, self.sources(), self.at)
             except Exception:
                 log.exception("could not decide the fields")
                 ready = False
@@ -209,8 +201,6 @@ class Build:
     async def ask(self, provider: str, query: str, depth: str):
         result = await self.gate.search(self.ledger, provider, query, depth)
         self.heard(provider, result)
-        for hit in result.urls:
-            self.found_by.setdefault(hit["url"], []).append(query)
         return result
 
     async def search(self, query: str, depth: str, providers: list):
@@ -266,39 +256,34 @@ class Build:
             await self.extract_all(found, lambda: 0)
 
     async def extract(self, url: str) -> None:
+        """Read one page as a browser shows it; a refused or lost read is tried once more."""
         self.tried.add(url)
-        plan = ["nimble", "nimble"] + (["tavily"] if self.gate.tavily else [])
-        sent = 0
-        while plan and self.may_call():
-            provider = plan.pop(0)
-            if self.avoid(provider):
-                continue
-            if sent:
+        for attempt in range(2):
+            if not self.may_call():
+                break
+            if attempt:
                 await asyncio.sleep(0.2)
-            result = await self.gate.extract(self.ledger, provider, url)
-            self.heard(provider, result)
+            result = await self.gate.extract(self.ledger, "nimble", url)
+            self.heard("nimble", result)
             if result.status == "skipped":
                 break
-            sent += 1
             if result.status not in ("refused", "unobserved", "bad_answer"):
                 return
-            if result.status == "unobserved":
-                if self.gate.tavily:  # one lost answer is enough: go to the other provider
-                    plan = [p for p in plan if p != provider]
-                elif sent >= 2:
-                    return
-        if not sent:
-            self.tried.discard(url)  # never asked for, so it has not failed
+        else:
+            return
+        if not attempt:
+            self.tried.discard(url)  # never asked for
 
     async def extract_all(self, urls: list, hold) -> None:
         """Read ``urls`` in order while more than ``hold()`` units remain."""
         pending = [u for u in urls if u not in self.tried]
         while pending and self.may_call():
-            cost = EXTRACT_COST["tavily" if self.avoid("nimble") else "nimble"]
-            room = (self.ledger.left - hold()) // cost
+            room = (self.ledger.left - hold()) // RENDER
             if room <= 0:
                 return
             batch, pending = pending[:room], pending[room:]
+            batch = [u for u in batch if u not in self.tried]
+            self.tried.update(batch)  # claimed now, so no other reader asks for the same page
             await asyncio.gather(*(self.extract(u) for u in batch))
 
     async def research(self) -> None:
@@ -308,14 +293,14 @@ class Build:
             if self.gate.live:
                 return 2.0
             # The last poll of a fast build starts just before the research window shuts.
-            return max(0.05, min(0.2, FAST_RESEARCH_END - 0.1 - self.elapsed()))
+            return max(0.05, min(0.2, FAST_RESEARCH_END - 0.1 - self.working()))
 
         def give_up() -> bool:
             if self.gate.live:
                 end = LIVE_RESEARCH_END
             else:
                 end = FAST_RESEARCH_END if self.fast() else SLOW_RESEARCH_END
-            return self.elapsed() >= end
+            return self.working() >= end
 
         for attempt in range(2):
             if not self.may_call():
@@ -327,45 +312,12 @@ class Build:
             if result.status != "refused":  # only a refused start is free to repeat
                 return
 
-    def failed_pages(self) -> list:
-        """Pages asked for and not read, that no full-page search has tried to cover."""
-        read = {url for url, _, _ in self.pages}
-        return sorted((u for u in self.tried - read - self.deep_covered),
-                      key=lambda u: (self.order.get(u, len(self.order)), u))
-
-    def recovery_queries(self, failed: list, most: int) -> list:
-        """Full-page queries that between them returned the most of ``failed``."""
-        name = support.company_name(self.domain)
-        left, chosen = list(failed), []
-        while left and len(chosen) < most:
-            covers: dict = {}
-            for url in left:
-                for found in self.found_by.get(url) or [f"{name} {self.domain}"]:
-                    query = f"{found} page"  # never the bare domain (§4)
-                    if query not in self.deep_used:
-                        covers.setdefault(query, []).append(url)
-            if not covers:
-                break
-            query = max(covers, key=lambda q: len(covers[q]))
-            chosen.append(query)
-            self.deep_used.add(query)
-            self.deep_covered.update(covers[query])
-            left = [u for u in left if u not in covers[query]]
-        return chosen
-
-    async def recover(self, hold) -> None:
-        """Another way to read pages whose extract failed: full-page searches, while budget allows."""
-        providers = ["nimble"] + (["tavily"] if self.gate.tavily else [])
-        while self.may_call():
-            failed = self.failed_pages()
-            cost = SEARCH_COST[("tavily" if self.avoid("nimble") else "nimble", "deep")]
-            room = (self.ledger.left - hold()) // cost
-            if not failed or room <= 0:
-                return
-            queries = self.recovery_queries(failed, min(room, 3))
-            if not queries:
-                return
-            await asyncio.gather(*(self.search(q, "deep", providers) for q in queries))
+    async def read_rest(self, urls: list, hold) -> None:
+        """Pages research cites first, then those the searches found."""
+        cited = list(dict.fromkeys(c["url"] for c in self.claims))
+        for url in cited:
+            self.order.setdefault(url, len(self.order))
+        await self.extract_all(list(dict.fromkeys(cited + urls)), hold)
 
     # -- the plan --------------------------------------------------------
 
@@ -376,9 +328,6 @@ class Build:
             first = ["nimble", "nimble", "tavily"] if self.gate.tavily else ["nimble"] * 3
             searches = [self.exact_search(first)]
             searches += [self.search(q, "lite", ["nimble", "nimble"]) for q in search_queries(self.domain)]
-            if self.gate.tavily:
-                name = support.company_name(self.domain)
-                searches.append(self.search(f"{name} {self.domain} company", "lite", ["tavily"]))
             results = [r for r in await asyncio.gather(*searches) if r is not None and r.ok]
             urls = rank_urls(self.domain, results)
             self.order = {url: index for index, url in enumerate(urls)}
@@ -387,21 +336,16 @@ class Build:
                 return 1 if self.exact_open else 0
 
             def hold() -> int:
-                return spare() + (0 if research.done() else CLAIM_RESERVE)
+                return spare() + (0 if research.done() else CITED_RENDERS * RENDER)
 
             late = asyncio.ensure_future(self.late_exact())
             await self.extract_all(urls, hold)
-            await self.recover(hold)
+            while not research.done() and self.may_call() and not (self.fast() and self.working() >= FAST_CITED_WAIT):
+                await asyncio.wait({research}, timeout=0.1)
+            await self.read_rest(urls, spare)
             await research
-            cited = list(dict.fromkeys(c["url"] for c in self.claims))
-            for url in cited:
-                self.order.setdefault(url, len(self.order))
-            # Pages left unread while units were held back, then pages only research cites.
-            rest = list(dict.fromkeys(urls + cited))
-            await asyncio.gather(
-                late,
-                self.extract_all(rest, spare),
-                self.recover(lambda: spare() + sum(u not in self.tried for u in rest)))
+            await self.read_rest(urls, spare)
+            await late
         finally:
             unfinished = [task for task in (research, late) if task is not None and not task.done()]
             for task in unfinished:

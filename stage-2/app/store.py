@@ -10,16 +10,18 @@ import copy
 import secrets
 from datetime import datetime, timezone
 
+from . import select, upgrade
+
 TRACK = "dossier"
 FORMAT_VERSION = 1
 
 FIELDS = ("legal_name", "hq_city", "ceo", "founded_year", "headcount_range", "funding_total")
 _INT_FIELDS = frozenset({"founded_year", "funding_total"})
-_PROVIDERS = frozenset({"nimble", "tavily"})
+_PROVIDERS = frozenset(select.PROVIDERS)
 
 
 def unknown_fields() -> dict:
-    return {name: {"value": None, "status": "unknown", "citations": []} for name in FIELDS}
+    return {name: {"value": None, "status": "unknown", "citations": [], "candidates": []} for name in FIELDS}
 
 
 class Store:
@@ -310,8 +312,22 @@ def _timestamp(value) -> None:
     _need(isinstance(value, str) and datetime.fromisoformat(value).tzinfo is not None)
 
 
+def _load_candidate(raw, name: str) -> dict:
+    kind = int if name in _INT_FIELDS else str
+    item = _take(raw, value=kind, url=str, excerpt=str, provider=str, retrieved_at=str, selected=bool)
+    _need(item["provider"] in _PROVIDERS and 1 <= len(item["excerpt"]) <= 500)
+    _need(raw["kind"] is None or raw["kind"] in select.KINDS)
+    _need(raw["published_at"] is None or isinstance(raw["published_at"], str))
+    _timestamp(item["retrieved_at"])
+    item.update(kind=raw["kind"], published_at=raw["published_at"])
+    return item
+
+
 def _load_fields(fields) -> dict:
+    """Validated fields. Stage-1 fields have no ``candidates``; stage-2 fields all do."""
     _need(isinstance(fields, dict) and set(fields) == set(FIELDS))
+    stage_two = all(isinstance(fields[n], dict) and "candidates" in fields[n] for n in FIELDS)
+    _need(stage_two or not any("candidates" in fields[n] for n in FIELDS))
     result = {}
     for name in FIELDS:
         entry = fields[name]
@@ -320,13 +336,17 @@ def _load_fields(fields) -> dict:
         if value is None:
             _need(status == "unknown" and not citations)
         else:
-            _need(status == "known" and citations and _is(value, int if name in _INT_FIELDS else str))
+            _need(status in (("known", "contested") if stage_two else ("known",)) and citations
+                  and _is(value, int if name in _INT_FIELDS else str))
         cited = []
         for citation in citations:
             item = _take(citation, url=str, excerpt=str, provider=str)
             _need(item["provider"] in _PROVIDERS and 1 <= len(item["excerpt"]) <= 500)
             cited.append(item)
         result[name] = {"value": value, "status": status, "citations": cited}
+        if stage_two:
+            _need(isinstance(entry["candidates"], list) and bool(entry["candidates"]) == (value is not None))
+            result[name]["candidates"] = [_load_candidate(c, name) for c in entry["candidates"]]
     return result
 
 
@@ -380,6 +400,10 @@ def _load(envelope) -> dict:
                        outcome=str, attempts=list)
         _need(record["seq"] == position)
         journal.append(record)
+
+    for domain, dossier in dossiers.items():
+        if "candidates" not in dossier["fields"][FIELDS[0]]:  # a stage-1 export
+            dossier["fields"] = upgrade.fields_from_journal(domain, dossier, journal)
 
     return {"_users": users, "_emails": emails, "_tokens": tokens, "_dossiers": dossiers,
             "_idem": idem, "_journal": journal, "_counters": counters}

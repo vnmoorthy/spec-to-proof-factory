@@ -250,5 +250,58 @@ class Reading(Base):
             self.error((422, "validation_failed"), "GET", "/dossiers?" + query, headers=self.ada)
 
 
+async def raw_get(app, target, accept=None):
+    sent = []
+    scope = {"type": "http", "method": "GET", "path": unquote(target),
+             "raw_path": target.encode(), "query_string": b"",
+             "headers": [] if accept is None else [(b"accept", accept.encode())]}
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        sent.append(message)
+
+    await app(scope, receive, send)
+    return sent[0]["status"], dict(sent[0]["headers"]), sent[1]["body"]
+
+
+class Screens(Base):
+    def get(self, target, accept=None):
+        return asyncio.run(raw_get(self.app, target, accept))
+
+    def test_every_screen_is_reachable_by_url(self):
+        browser = "text/html,application/xhtml+xml,*/*;q=0.8"
+        for path in ("/", "/dossiers/a.test", "/dossiers/a.test/evidence", "/contested",
+                     "/signup", "/login", "/dossiers/WWW.A.test."):
+            status, headers, body = self.get(path, browser)
+            self.assertEqual((status, headers[b"content-type"]),
+                             (200, b"text/html; charset=utf-8"), path)
+            self.assertIn(b"/static/app.js", body)
+
+    def test_dossier_path_is_json_without_text_html(self):
+        for accept in (None, "*/*", "application/json"):
+            status, headers, _ = self.get("/dossiers/a.test", accept)
+            self.assertEqual((status, headers[b"content-type"], headers[b"vary"]),
+                             (401, b"application/json; charset=utf-8", b"Accept"))
+
+    def test_list_stays_json(self):
+        self.assertEqual(self.get("/dossiers", "text/html")[0], 401)
+
+    def test_assets_ship_with_the_service_and_nothing_is_external(self):
+        for path, kind in (("/static/app.js", b"text/javascript"), ("/static/app.css", b"text/css")):
+            status, headers, body = self.get(path)
+            self.assertEqual(status, 200)
+            self.assertTrue(headers[b"content-type"].startswith(kind))
+            self.assertNotIn(b"https://", body.replace(b"https?:", b""))
+        self.assertEqual(self.get("/static/../server.py")[0], 404)
+        self.assertEqual(self.get("/static/index.js")[0], 404)
+
+    def test_untrusted_text_is_never_written_as_markup(self):
+        script = self.get("/static/app.js")[2]
+        for sink in (b"innerHTML", b"outerHTML", b"insertAdjacentHTML", b"document.write", b"eval("):
+            self.assertNotIn(sink, script)
+
+
 if __name__ == "__main__":
     unittest.main()

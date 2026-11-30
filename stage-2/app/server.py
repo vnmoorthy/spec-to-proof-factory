@@ -16,6 +16,7 @@ import re
 import secrets
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from pathlib import Path
 from urllib.parse import parse_qsl, unquote
 
 from app import support
@@ -191,6 +192,49 @@ def encode(payload):
         return json.dumps(_finite(payload), **options).encode("ascii")
 
 
+# ---------------------------------------------------------------- screens
+
+class Asset:
+    """A file of the browser interface, shipped in the image."""
+
+    def __init__(self, name, content_type):
+        self.content = (Path(__file__).parent / "static" / name).read_bytes()
+        self.content_type = content_type.encode("ascii")
+
+
+_SHELL = Asset("index.html", "text/html; charset=utf-8")
+_ASSETS = {
+    "/static/app.js": Asset("app.js", "text/javascript; charset=utf-8"),
+    "/static/app.css": Asset("app.css", "text/css; charset=utf-8"),
+}
+_SCREENS = ("/", "/contested", "/signup", "/login")
+_SECURITY = [
+    (b"content-security-policy",
+     b"default-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'"),
+    (b"x-content-type-options", b"nosniff"),
+]
+
+
+def screen_for(request):
+    """The browser answer to this request, or None when it is an API request."""
+    if request.method != "GET":
+        return None
+    path = request.path
+    if path in _ASSETS:
+        return _ASSETS[path]
+    if path in _SCREENS:
+        return _SHELL
+    parts = path.split("/")
+    if len(parts) >= 3 and parts[0] == "" and parts[1] == "dossiers" and parts[2]:
+        if len(parts) == 4 and parts[3] == "evidence":
+            return _SHELL
+        # The browser and the API share this path; the Accept header tells them apart.
+        accept = request.headers.get("accept", b"").lower()
+        if len(parts) == 3 and b"text/html" in accept:
+            return _SHELL
+    return None
+
+
 # ---------------------------------------------------------------- application
 
 class Request:
@@ -243,17 +287,29 @@ class App:
             log.exception("request failed")
             status = 500
             payload = {"error": {"code": "internal_error", "message": "unexpected error"}}
-        content = b"" if status == 204 else encode(payload)
         headers = []
         if status != 204:
-            headers = [
-                (b"content-type", b"application/json; charset=utf-8"),
+            if isinstance(payload, Asset):
+                content, content_type = payload.content, payload.content_type
+                headers = list(_SECURITY)
+            else:
+                content, content_type = encode(payload), b"application/json; charset=utf-8"
+            headers += [
+                (b"content-type", content_type),
                 (b"content-length", str(len(content)).encode("ascii")),
+                # One path serves two representations: never reuse a stored answer.
+                (b"cache-control", b"no-store"),
+                (b"vary", b"Accept"),
             ]
+        else:
+            content = b""
         await send({"type": "http.response.start", "status": status, "headers": headers})
         await send({"type": "http.response.body", "body": content})
 
     async def dispatch(self, request):
+        screen = screen_for(request)
+        if screen is not None:
+            return 200, screen
         fixed = {
             ("GET", "/health"): self.health,
             ("POST", "/_test/reset"): self.reset,

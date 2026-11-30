@@ -7,7 +7,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir --disable-pip-version-check -r requirements.txt
 
 COPY app ./app
-RUN python -m compileall -q app && useradd --system --no-create-home service
+RUN python -m compileall -q app && useradd --system --create-home service
 USER service
 
 EXPOSE 8080

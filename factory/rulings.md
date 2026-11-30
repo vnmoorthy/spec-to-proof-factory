@@ -1,0 +1,16 @@
+# Rulings
+
+Stage 1. Each ruling stands once one other seat concurs (concurrence noted at the end of each).
+
+- **RUL-1 (A.1, A.2).** "An excerpt is a **single sentence** when, with every run of whitespace written as one space, this rule splits it into exactly one sentence." The service cites only whole sentences that A.1 yields from a page's prose (line by line), never a clause cut out of one: cutting could drop a negating phrase, and "read on its own" must hold. Excerpt = the sentence with each whitespace run written as one space; over 500 characters means not citable.
+- **RUL-2 (Pages).** Header line = capitalised words joined by `-`, then `:` then (space value | end of line). If the first line is a header line the header runs to the first empty line; no empty line means the text has no prose. Line breaks: \n, \r\n, \r.
+- **RUL-3 (Evidence).** Search snippets (`lite`) and truncated bodies (`fast`) are never cited or used to decide a field: a cut sentence can read as a different sentence. Only full page text (extract, deep search) and research citations are used. A research citation is used only when its excerpt supports the value by Appendix A; if the cited page's text was gathered, prefer page-derived citations.
+- **RUL-4 (§5, §6, §7 precedence).** 401, then Idempotency-Key absent/empty 400, then key > 255 chars 422, then body parse / not an object 400 (POST /dossiers only; refresh ignores its body), then an already claimed key (409 or replay), then field type 400, then field presence/format 422, then 404/normal. Refresh: after the key, the path's domain is normalised (422), then 404.
+- **RUL-5 (§7 same body).** For POST /dossiers the compared body is the raw JSON value of `domain` (absence distinct from any value). Replay is keyed by (user, method, raw path, key). The stored status is irrelevant: a replay is always 200.
+- **RUL-6 (§4).** The exact-domain search: one per build that a provider answers without error. Errors are retried (and may go to Tavily if configured) until one answers or attempts end; once one answered, no other search uses that exact query. A search whose answer never arrives is not an answered search and is charged; retry once.
+- **RUL-7 (§9).** Reserve the full cost before each call, under the lock; refund only on an observed error status; timeouts and connection failures stay charged. Every charge counts in `spent_units` as it is reserved/settled. SDK or WebRouter internal retries must be off or accounted.
+- **RUL-8 (§10 + running build).** Export while building: dossier as before that build, spent_units included; no prior completed build means state `failed`, fields unknown, researched_at null.
+- **RUL-9 (§3.3).** An epoch counter bumps on reset and import; a build whose epoch is stale writes nothing and makes no further calls.
+- **RUL-10 (§2 disk ephemeral).** "Disk | ephemeral; state need not survive a container restart": state, call journal and raw responses are kept in memory and exported (band rules 6, 7 met by the in-process journal); no on-disk journal.
+- **RUL-11 (§4 email).** "`local@domain`": exactly one `@`, non-empty sides, no whitespace. Emails compare exactly as written (no case folding is stated).
+- **RUL-12 (types).** A field present with the wrong JSON type, null included, is 400; absent is 422.

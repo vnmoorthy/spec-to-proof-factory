@@ -1,0 +1,9 @@
+import sys; B,F=sys.argv[1:3]; sys.argv=["attack.py",B,F,"none"]
+exec(open(__file__.rsplit("/",1)[0]+"/attack.py").read())
+dom="acme-robotics.test"; ps=pages(dom,8)
+cl={"ceo":{"value":"Dana Ruiz","citations":[{"url":f"https://w.test/{i}","excerpts":["Dana Ruiz is the CEO of Acme Robotics."]} for i in range(3)]}}
+half=[p for p in ps if not p["url"].endswith(("about","legal"))]
+for lab,kw in [("base",{"pages":ps,"run_seconds":.9}),("run6.0",{"pages":ps,"run_seconds":6.0}),("run6.6",{"pages":ps,"run_seconds":6.6}),("run7.0 claims",{"pages":half,"run_seconds":7.0,"claims":cl}),("run6.4 claims",{"pages":half,"run_seconds":6.4,"claims":cl}),("run5.8 claims",{"pages":half,"run_seconds":5.8,"claims":cl}),("never",{"pages":half,"run_seconds":99}),
+  ("500 every2",{"pages":half,"run_seconds":6,"claims":cl,"faults":[{"op":"*","mode":"status","status":500,"every":2}]}),("search500",{"pages":ps,"faults":[{"op":"search","mode":"status","status":500}]}),("extract500",{"pages":half,"run_seconds":6,"claims":cl,"faults":[{"op":"extract","mode":"status","status":500}]}),("all500",{"faults":[{"op":"*","mode":"status","status":500}]}),("start500",{"pages":half,"faults":[{"op":"start","mode":"status","status":500}]}),("poll500",{"pages":half,"faults":[{"op":"poll","mode":"status","status":500}]}),("result500",{"pages":half,"faults":[{"op":"result","mode":"status","status":500}]}),("nopage",{"pages":half,"claims":cl,"run_seconds":6.4,"faults":[{"op":"extract","mode":"nopage"}]})]:
+    fset(latency=.95,**kw); reset(); h=login(); t=time.time(); post(h,dom); d=wait(h,dom,40); dt=time.time()-t; lg=log()
+    print(lab.ljust(16),round(dt,2),"OVER" if dt>10 else "",d["state"],d["spent_units"],sum(l["units"] for l in lg),"known",sum(v["value"] is not None for v in d["fields"].values()),{o:sum(l["op"]==o for l in lg) for o in ("search","extract","start","poll","result")})

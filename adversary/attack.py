@@ -214,6 +214,7 @@ def g_state():
     for _ in range(2): exp(c.post("/_test/import", json=e1), 204)
     ck(c.get(f"/dossiers/{dom}", headers=h).json() == d1, "import equal", c.get(f"/dossiers/{dom}", headers=h).text); e2 = c.get("/_test/export").json(); ck(e2 == e1, "export idempotent", [k for k in e1["state"] if e1["state"][k] != e2["state"].get(k)])
     r = post(h, dom, "e1"); ck(r.status_code == 200 and r.json() == r0.json(), "idem after import", r.text); exp(c.get("/dossiers", headers={"Authorization": "Bearer " + tok}), 200); exp(c.post("/auth/login", json={"email": "s@s.co", "password": PW}), 200); ck(len(log()) == n, "import made calls")
+    e1 = c.get("/_test/export").json()
     for bad in ({}, {**e1, "track": "x"}, {**e1, "format_version": 2}, {**e1, "format_version": "1"}, {**e1, "format_version": True}, {**e1, "format_version": 1.0}, {**e1, "state": {}}, {**e1, "state": None}, {**e1, "state": []}, {"track": "dossier", "format_version": 1}):
         r = c.post("/_test/import", json=bad); ck(r.status_code == 422 or (bad.get("format_version") == 1.0 and r.status_code == 204) or (r.status_code == 400 and not isinstance(bad.get("state", {}), dict)), f"bad import {str(bad)[:60]}", r.status_code, r.text)
         ck(c.get("/_test/export").json() == e1, f"bad import changed state {str(bad)[:60]}")

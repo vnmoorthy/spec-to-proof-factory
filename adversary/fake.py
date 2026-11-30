@@ -41,8 +41,8 @@ def matches(query):
         if dom and not (dom in q or name_of(dom) in q): continue
         tags = p.get("tags")
         if tags and not any(t.lower() in q for t in tags): continue
-        out.append(p)
-    return out[:10]
+        out.append((0 if tags else 1, p))
+    return [p for _, p in sorted(out, key=lambda x: x[0])][:10]
 
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"

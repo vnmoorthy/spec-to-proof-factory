@@ -1,4 +1,4 @@
-# Stage 2 coverage (verifier), candidate 202d209
+# Stage 2 coverage (verifier), final 32f5e75 (runs on 202d209 and 98a12fe named in the verdicts)
 
 | requirement | evidence |
 |---|---|
@@ -12,7 +12,7 @@
 | Upgrade import (kinds, claims, running build, replay, tokens, re-import) | bb2 S2_upgrade on real stage-1-final exports; harness stage 2 |
 | Negotiation | bb2 S2_negotiation |
 | Screens and test ids | harness stage 2 (12 tests); surface's browser run; NONE by me |
-| Product direction, 375 px, contrast, focus | surface's browser run; NONE by me |
+| Product direction, 375 px, contrast, focus | surface browser run (88 checks, axe 27 runs, stub builder); NONE by me |
 | Latest read wins, uncertain flows, polling | harness; NONE by me |
 | kernel / browserbase | not used (optional) |
 | Known limit: all renders refused or no page -> every field unknown | stage-1 set V60 (fails by RUL-20) |

@@ -13,7 +13,7 @@ try:
     import httpx
     import web_router  # noqa: F401
     from app import builder
-    from app.gateway import Gateway
+    from app.gateway import Gateway, Ledger
     from app.store import Store
 except ImportError as missing:  # pragma: no cover
     raise unittest.SkipTest(f"dependencies not installed: {missing}")
@@ -64,8 +64,9 @@ class Providers:
             if fault == "nopage" or body["url"] != PAGE:
                 return httpx.Response(200, json={"status": "failed", "url": body["url"], "task_id": "t",
                                                  "status_code": 404, "data": {}})
+            text = self.wall if fault == "wall" else TEXT
             return httpx.Response(200, json={"status": "success", "url": PAGE, "task_id": "t",
-                                             "status_code": 200, "data": {"markdown": TEXT}})
+                                             "status_code": 200, "data": {"markdown": text}})
         if operation == "result":
             claim = {"path": "ceo", "citations": [{"url": "https://news.test/x", "excerpts": [CEO]}]}
             return httpx.Response(200, json={"run": run, "output": {
@@ -134,6 +135,26 @@ class BuildTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(extracts)
             self.assertEqual({r["outcome"] for r in extracts}, {"no_page"})
             self.assertTrue(all(r["charged_units"] == 1 for r in extracts))
+
+    async def test_page_that_looks_like_a_wall_is_still_evidence(self):
+        wall = "Sign in to view more. Log in to continue.\n" + TEXT
+
+        def serve(operation, body):
+            return "wall" if operation == "extract" else None
+
+        providers = Providers(serve)
+        providers.wall = wall
+        gate = Gateway({"NIMBLE_API_KEY": "k" * 8, "NIMBLE_BASE_URL": "http://providers.test"},
+                       transport=httpx.MockTransport(providers))
+        store = Store()
+        store.reset({"now": datetime(2026, 3, 1, tzinfo=timezone.utc), "users": []})
+        store.ensure_dossier(DOMAIN)
+        claim = store.claim_build(DOMAIN, store.epoch)
+        ledger = Ledger(store, DOMAIN, store.epoch, claim["number"])
+        result = await gate.extract(ledger, "nimble", PAGE)
+        await gate.aclose()
+        self.assertEqual((result.status, [p["text"] for p in result.pages]), ("ok", [wall]))
+        self.assertEqual(store.get_dossier(DOMAIN)["spent_units"], 1)
 
     async def test_research_that_never_ends_does_not_hold_a_fast_build(self):
         loop = asyncio.get_running_loop()

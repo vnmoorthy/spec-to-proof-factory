@@ -186,6 +186,25 @@ def research_claims(answers: list) -> list:
     return claims
 
 
+def served_page(provider: str, url: str, answers: list) -> dict | None:
+    """A page the provider did serve that WebRouter set aside (it drops what looks like a
+    sign-in wall). The text is evidence all the same (§4), so read it from the raw answer."""
+    last = next((a for a in reversed(answers) if a.get("status") == 200), None)
+    try:
+        payload = _dict(json.loads((last or {}).get("body") or ""))
+    except (ValueError, RecursionError):
+        return None
+    if provider == "nimble":
+        code = payload.get("status_code")
+        if payload.get("status") != "success" or (isinstance(code, (int, float)) and code >= 400):
+            return None
+        text, served = _text(_dict(payload.get("data")).get("markdown")), _text(payload.get("url"))
+    else:
+        first = _dict(next(iter(_list(payload.get("results"))), None))
+        text, served = _text(first.get("raw_content")), _text(first.get("url"))
+    return {"url": served or url, "text": text, "provider": provider} if text else None
+
+
 class Gateway:
     def __init__(self, env=None, transport=None) -> None:
         self._transport = transport  # tests only: an httpx transport standing in for the providers
@@ -301,7 +320,12 @@ class Gateway:
                          for d in response.documents if d.content]
                 return Result("ok" if pages else "no_page", pages=pages)
 
-            result, failed, code = await self._send(ledger, seq, call)
+            answers: list = []
+            result, failed, code = await self._send(ledger, seq, call, answers)
+            page = served_page(provider, url, answers) if failed or not result.pages else None
+            if page:
+                outcome = "ok"
+                return Result("ok", pages=[page])
             if failed is None:
                 outcome = result.status
                 return result

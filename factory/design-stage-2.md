@@ -18,4 +18,9 @@ Base: main e014989 (stage-2/ is an unchanged copy of stage-1/). Work only in sta
 - RUL-21 kind: only `own|filing|news|aggregator` (exact, case-sensitive header value, surrounding whitespace ignored); otherwise the URL host normalised as a domain equals the company's domain -> own, else aggregator. `Published` must be RFC 3339 with an explicit offset, else null. Null kind only for imported candidates.
 - RUL-22 "A candidate of lower authority is selected only when no candidate of higher authority exists for that field." Ranking by the four stated keys; values equal as JSON after trimming; citations = candidates with the selected value, in rank order.
 - RUL-23 Candidate identity is (field, page URL, value): one candidate per page and value; its excerpt is the first supporting whole sentence; provider `nimble`.
-- RUL-24 A research claim contributes no candidate by itself; its cited page does, through its own text. A claim whose page could not be read contributes nothing (no page text).
+- RUL-24 A research claim contributes no candidate by itself; its cited page does, through its own text. A claim whose page could not be read contributes nothing (no page text).  Amended: an unsupported or unread-page claim: a supported claim whose page could not be read gives one candidate for that page (kind by host, published null).
+
+## Rulings added (verifier's points, all accepted)
+- RUL-25 (import kinds): listed `Kind` header in the stage-1 page text, else null; `Published` likewise, else null. Nothing inferred from the URL. Import claims: a research excerpt that passed RUL-3(b)/15 gives a candidate keyed (url, value), provider as the recorded provider, unless the page text already gives that pair; the build used is found by summing charged units up to `spent_units`, the last answered one; `retrieved_at` = `researched_at`.
+- RUL-24 for builds (restored as first written; verifier quote "a citation's excerpt must appear in the page's text"): no candidate from a claim whose page was not read.
+- 429 wait is measured from when the 429 was answered, per identity; the 0.2 s retry only for other statuses.

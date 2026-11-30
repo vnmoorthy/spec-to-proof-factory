@@ -51,14 +51,15 @@ FULL = "Title: About\nFacts: {\"ceo\": \"Wrong Person\"}\n\nAcme Robotics has th
 EXP = {"legal_name": "Acme Robotics, Inc.", "hq_city": "Lisbon", "ceo": "Dana Ruiz", "founded_year": 2014, "headcount_range": "51-200", "funding_total": 12000000}
 def log(): return fk("/_fake/log", method="GET")
 def units(l): return sum(e["units"] for e in l)
+S2 = bool(os.environ.get("STAGE2"))
 def shape(d, pages):
     assert set(d) == {"dossier_id", "domain", "state", "researched_at", "spent_units", "fields"}, d.keys()
     assert list(sorted(d["fields"])) == sorted(EXP)
     for f, x in d["fields"].items():
-        assert set(x) == {"value", "status", "citations"}
+        assert set(x) - ({"candidates"} if S2 else set()) == {"value", "status", "citations"}
         if x["value"] is None: assert x["status"] == "unknown" and x["citations"] == []
         else:
-            assert x["status"] == "known" and x["citations"]
+            assert x["status"] in (("known", "contested") if S2 else ("known",)) and x["citations"]
             for c in x["citations"]:
                 assert set(c) == {"url", "excerpt", "provider"} and 1 <= len(c["excerpt"]) <= 500 and c["provider"] in ("nimble", "tavily"), c
                 t = pages[c["url"]]; assert " ".join(c["excerpt"].split()) in " ".join(t.split()), c
@@ -171,7 +172,7 @@ def V58_66_build_happy():
     d = wait(h, A); el = time.time() - t0; assert el < 10, el
     v = shape(d, {u: FULL}); assert v == EXP, v; assert d["state"] == "ready" and d["researched_at"].startswith("2026-03-01T09:00:00"), d["researched_at"]
     l = log(); assert d["spent_units"] == units(l) <= 80, (d["spent_units"], units(l))
-    assert sum(e.get("query") == A for e in l) == 1 and all(e.get("render") in (None, False) for e in l)
+    assert sum(e.get("query") == A for e in l) == 1 and all(e.get("render") in ((True, None) if S2 else (None, False)) for e in l)
     for e in l:
         if e["op"] == "start": assert A in e["input"] and set(e["schema"]["properties"]) == set(EXP), e
     s = raw("POST", f"/dossiers/{A}/refresh", None, K(h)); assert s[0] == 202

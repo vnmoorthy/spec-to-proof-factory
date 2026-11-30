@@ -1,6 +1,6 @@
 Harness: Codex
 Model: gpt-6-astra
-Effort: ultra
+Effort: high
 
 
 # verifier

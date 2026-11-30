@@ -79,6 +79,12 @@ function notice(kind, title, text, attributes, ...actions) {
 
 const loading = (text) => h('p', {class: 'loading', role: 'status'}, text);
 
+// While a retry is in flight the outcome is still unknown: that notice stays until an answer.
+function sending(messages, text, retrying) {
+  const unknown = retrying ? messages.querySelector('.notice.is-uncertain') : null;
+  messages.replaceChildren(...[unknown, loading(text)].filter(Boolean));
+}
+
 // ---------------------------------------------------------------- requests
 
 // status 0 means no answer arrived: the outcome is unknown.

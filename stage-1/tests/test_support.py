@@ -218,6 +218,14 @@ class Decide(unittest.TestCase):
         sources = [page("Acme Robotics was founded in 2014.", url=f"u{i % 7}") for i in range(20)]
         self.assertEqual(len(support.decide(D, sources)["founded_year"]["citations"]), 5)
 
+    def test_name_split_by_any_whitespace_or_given_as_domain(self):
+        for text in ("Acme\u00a0\t Robotics was founded in 2014.",
+                     "Filler.\r\nThe owner of ACME-ROBOTICS.test was founded in 2014. More."):
+            self.assertEqual(support.decide(D, [page(text)])["founded_year"]["value"], 2014, text)
+        across_lines = "Acme\nRobotics was founded in 2014."
+        self.assertEqual(support.decide(D, [page(across_lines)])["founded_year"]["status"],
+                         "unknown")
+
     def test_long_excerpt_skipped(self):
         long = "Acme Robotics was founded in 2014 " + "x" * 500 + "."
         self.assertEqual(support.decide(D, [page(long)])["founded_year"]["status"], "unknown")

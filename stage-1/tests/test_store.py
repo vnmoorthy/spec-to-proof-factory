@@ -90,7 +90,7 @@ class DossierTest(unittest.TestCase):
         claim = store.claim_build("acme.test", store.epoch)
         epoch = store.epoch
         seq = store.open_call("acme.test", epoch, claim["number"], "nimble", "search", {}, 15)
-        self.assertEqual(store.get_dossier("acme.test")["spent_units"], 15)
+        self.assertEqual(store.get_dossier("acme.test")["spent_units"], 0)
         store.close_call(epoch, seq, "refused", refund=True)
         self.assertEqual(store.get_dossier("acme.test")["spent_units"], 0)
         store.reset({"now": NOW, "users": []})

@@ -32,6 +32,9 @@ BUDGET = 80
 CALL_TIMEOUT = 60.0  # at least 30 s for a live call (§8, RUL-14)
 LIVE_HOST = "sdk.nimbleway.com"
 MAX_RESULTS = 10
+# httpcore's pool scans every connection for every waiting request, so one pool shared by
+# hundreds of concurrent calls costs quadratic CPU. Calls are spread over several routers.
+SHARDS = 16
 SEARCH_COST = {
     ("nimble", "lite"): 1, ("nimble", "fast"): 5, ("nimble", "deep"): 15,
     ("tavily", "lite"): 8, ("tavily", "fast"): 16, ("tavily", "deep"): 16,
@@ -192,47 +195,56 @@ class Gateway:
         self.live = not base or urlsplit(base).hostname == LIVE_HOST
         self.tavily = bool(env.get("TAVILY_API_KEY") and env.get("TAVILY_BASE_URL"))
         self.call_timeout = CALL_TIMEOUT
-        self._router = None
+        self._routers: list = []
+        self._turn = 0
+        self._ssl = None
         self._clients: list = []
 
     def _client(self) -> httpx.AsyncClient:
+        if self._ssl is None:
+            self._ssl = httpx.create_ssl_context()
         client = httpx.AsyncClient(
+            verify=self._ssl,
             transport=self._transport,
             event_hooks={"response": [_retain]},
-            limits=httpx.Limits(max_connections=1000, max_keepalive_connections=100),
+            limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
             timeout=self.call_timeout,
             follow_redirects=True,
         )
         self._clients.append(client)
         return client
 
+    def _build_router(self) -> AsyncWebRouter:
+        nimble = AsyncNimble(
+            api_key=self._env.get("NIMBLE_API_KEY"),
+            base_url=self._env.get("NIMBLE_BASE_URL") or None,
+            max_retries=0,
+            timeout=self.call_timeout,
+            http_client=self._client(),
+        )
+        config = {"nimble": {"async_client": nimble}}
+        if self.tavily:
+            config["tavily"] = {"api_base_url": self._env["TAVILY_BASE_URL"],
+                                "api_key": self._env["TAVILY_API_KEY"], "client": self._client()}
+        return AsyncWebRouter("nimble", provider_config=config, hop_timeout=False, timeout_cooldown=False)
+
     def router(self) -> AsyncWebRouter:
-        if self._router is None:
-            nimble = AsyncNimble(
-                api_key=self._env.get("NIMBLE_API_KEY"),
-                base_url=self._env.get("NIMBLE_BASE_URL") or None,
-                max_retries=0,
-                timeout=self.call_timeout,
-                http_client=self._client(),
-            )
-            config = {"nimble": {"async_client": nimble}}
-            if self.tavily:
-                config["tavily"] = {"api_base_url": self._env["TAVILY_BASE_URL"],
-                                    "api_key": self._env["TAVILY_API_KEY"], "client": self._client()}
-            self._router = AsyncWebRouter("nimble", provider_config=config,
-                                          hop_timeout=False, timeout_cooldown=False)
-        return self._router
+        """The next of the routers, built on first use."""
+        if not self._routers:
+            self._routers = [self._build_router() for _ in range(SHARDS)]
+        self._turn = (self._turn + 1) % SHARDS
+        return self._routers[self._turn]
 
     async def aclose(self) -> None:
         for client in self._clients:
             await client.aclose()
-        self._clients, self._router = [], None
+        self._clients, self._routers = [], []
 
     async def _send(self, ledger: Ledger, seq: int, call, keep: list | None = None):
         """Run one exchange: (value, None, None) or (None, failure, last HTTP status)."""
         sink: list = []
         try:
-            self.router()
+            self.router()  # builds the routers on first use
         except Exception as exc:  # misconfigured: nothing was sent
             ledger.note(seq, [{"error": f"{type(exc).__name__}: {exc}"[:2000]}])
             return None, "not_sent", None

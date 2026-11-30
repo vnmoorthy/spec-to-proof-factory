@@ -184,6 +184,23 @@ def _name_patterns(domain):
     return _whole((name,)), _whole((name, domain))
 
 
+@lru_cache(maxsize=256)
+def _mention_pattern(domain):
+    """Matches every line that may hold a sentence naming the company, and more."""
+    loose = r"\s+".join(re.escape(word) for word in company_name(domain).split())
+    return re.compile(f"{loose}|{re.escape(domain)}", re.IGNORECASE)
+
+
+def _naming_sentences(domain, body):
+    """The sentences of some prose that can name the company, without splitting the rest."""
+    mention = _mention_pattern(domain)
+    return [
+        sentence
+        for line in _LINE_BREAK.split(body) if mention.search(line)
+        for sentence in sentences(line)
+    ]
+
+
 # ---------------------------------------------------------------- value formats (A.4)
 
 def _words(text):
@@ -504,13 +521,15 @@ def decide(domain, sources):
     pages = [s for s in usable if s["kind"] == "page"]
     claims = [s for s in usable if s["kind"] != "page"]
 
-    held = {}  # url -> the collapsed prose of each gathered page
+    held = {}  # url -> the prose of each gathered page
     candidates = []  # (url, excerpt, provider, claim or None), page-derived first
     for source in pages:
         url = source["url"]
         body = prose(source["text"])
-        held.setdefault(url, []).append(" ".join(body.split()))
-        candidates.extend((url, s, source["provider"], None) for s in sentences(body))
+        held.setdefault(url, []).append(body)
+        candidates.extend(
+            (url, s, source["provider"], None) for s in _naming_sentences(domain, body)
+        )
     for source in claims:
         url = source["url"]
         text = _single_sentence(source["text"])
@@ -518,7 +537,7 @@ def decide(domain, sources):
             continue
         # An excerpt is judged as delivered, but when we hold the page it must occur
         # in that page's prose: neither invented nor taken from the header.
-        if url in held and not any(text in body for body in held[url]):
+        if url in held and not any(text in " ".join(body.split()) for body in held[url]):
             continue
         candidates.append((url, text, source["provider"], source))
 

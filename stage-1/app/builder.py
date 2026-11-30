@@ -15,9 +15,10 @@ from .gateway import SEARCH_COST, Gateway, Ledger
 log = logging.getLogger("dossier.builder")
 
 # Times are seconds since the build started.
-FAST_ANSWER = 1.5        # every answer this quick: the 10 s bound of §8 applies
-FAST_RESEARCH_END = 7.8  # then stop waiting for a research run here
-FAST_LAST_CALL = 8.4     # and start no further call here
+FAST_ANSWER = 1.7        # every answer this quick (1 s plus load): the 10 s bound of §8 applies
+FAST_RESEARCH_END = 7.1  # start no poll after this (a finished run costs two answers)
+FAST_LAST_CALL = 8.0     # start no other call after this
+FAST_HARD_END = 9.2      # and stop here, so the build has ended inside 10 s
 SLOW_RESEARCH_END = 90.0
 LIVE_RESEARCH_END = 240.0
 LAST_CALL = 230.0        # no new call after this; one made here still waits over 30 s
@@ -79,6 +80,14 @@ async def aclose() -> None:
         await _gateway.aclose()
 
 
+def warm() -> None:
+    """Build the provider clients before the first build needs them."""
+    try:
+        gateway().router()
+    except Exception as exc:  # misconfigured: the builds themselves record it
+        log.warning("providers not ready: %s", type(exc).__name__)
+
+
 def search_queries(domain: str) -> list:
     name = support.company_name(domain)
     return [q.format(name=name, domain=domain) for q in FIELD_QUERIES]
@@ -117,13 +126,16 @@ class Build:
         self.tried: set = set()
         self.began = 0.0
         self.deep_queries = list(DEEP_QUERIES)
+        self.exact_open = True  # no exact-domain search answered or given up yet
+        self.exact_lost = 0
 
     def elapsed(self) -> float:
         return asyncio.get_running_loop().time() - self.began
 
     def fast(self) -> bool:
-        """Not live, and every answer so far came quickly enough for the 10 s bound to apply."""
-        return not self.gate.live and self.ledger.slowest <= FAST_ANSWER
+        """Not live, and every answer, given or awaited, quick enough for the 10 s bound to apply."""
+        return (not self.gate.live and self.ledger.slowest <= FAST_ANSWER
+                and self.ledger.waiting(asyncio.get_running_loop().time()) <= FAST_ANSWER)
 
     def may_call(self) -> bool:
         last = FAST_LAST_CALL if self.fast() else LAST_CALL
@@ -131,12 +143,18 @@ class Build:
 
     async def run(self) -> None:
         self.began = asyncio.get_running_loop().time()
+        work = asyncio.ensure_future(self.gather())
         try:
-            await asyncio.wait_for(self.gather(), HARD_END)
-        except asyncio.TimeoutError:
-            log.warning("build of a dossier reached its time limit")
-        except Exception:
-            log.exception("build ended early")
+            while not (await asyncio.wait({work}, timeout=0.1))[0]:
+                elapsed = self.elapsed()
+                if elapsed >= HARD_END or (elapsed >= FAST_HARD_END and self.fast()):
+                    break
+        finally:
+            if not work.done():
+                work.cancel()
+            outcome = (await asyncio.gather(work, return_exceptions=True))[0]
+            if isinstance(outcome, Exception):
+                log.error("build ended early", exc_info=outcome)
         self.finish()
 
     def finish(self) -> None:
@@ -181,10 +199,31 @@ class Build:
                 break
         return result
 
-    async def exact_search(self):
-        # The one search whose query is exactly the domain (§4).
-        providers = ["nimble"] * 3 + (["tavily"] if self.gate.tavily else [])
-        return await self.search(self.domain, "lite", providers)
+    async def exact_search(self, providers: list):
+        """The one search whose query is exactly the domain (§4). Refusals are free and do
+        not count, so it is repeated; once answered, or twice lost, it is never sent again."""
+        result = None
+        for attempt, provider in enumerate(providers):
+            if not self.exact_open or not self.may_call():
+                break
+            if attempt:
+                await asyncio.sleep(0.2)
+            result = await self.gate.search(self.ledger, provider, self.domain, "lite")
+            self.absorb(result)
+            self.exact_lost += result.status in ("unobserved", "bad_answer")
+            if result.status in ("ok", "skipped") or self.exact_lost >= 2:
+                self.exact_open = False
+        return result
+
+    async def late_exact(self) -> None:
+        """Keep asking while the rest of the build goes on, and read what it finds."""
+        providers = (["tavily"] if self.gate.tavily else []) + ["nimble"] * 8
+        result = await self.exact_search(providers)
+        if result is not None and result.ok:
+            found = rank_urls(self.domain, [result])
+            for url in found:
+                self.order.setdefault(url, len(self.order))
+            await self.extract_all(found, lambda: 0)
 
     async def extract(self, url: str) -> None:
         self.tried.add(url)
@@ -215,7 +254,10 @@ class Build:
         query, schema = research_request(self.domain)
 
         def pause() -> float:
-            return 2.0 if self.gate.live else 0.25
+            if self.gate.live:
+                return 2.0
+            # The last poll of a fast build starts just before the research window shuts.
+            return max(0.05, min(0.2, FAST_RESEARCH_END - 0.1 - self.elapsed()))
 
         def give_up() -> bool:
             if self.gate.live:
@@ -251,7 +293,7 @@ class Build:
                 fields = support.decide(self.domain, self.sources())
                 if all(entry["status"] == "known" for entry in fields.values()):
                     return
-                room = 1
+                room = min(room, 3)  # side by side, to end sooner
             batch, self.deep_queries = self.deep_queries[:room], self.deep_queries[room:]
             await asyncio.gather(*(
                 self.search(q.format(name=name, domain=self.domain), "deep", providers) for q in batch))
@@ -260,8 +302,9 @@ class Build:
 
     async def gather(self) -> None:
         research = asyncio.ensure_future(self.research())  # reserves its 25 units first
+        late = None
         try:
-            searches = [self.exact_search()]
+            searches = [self.exact_search(["nimble"] * 3)]
             searches += [self.search(q, "lite", ["nimble", "nimble"]) for q in search_queries(self.domain)]
             if self.gate.tavily:
                 name = support.company_name(self.domain)
@@ -270,9 +313,13 @@ class Build:
             urls = rank_urls(self.domain, results)
             self.order = {url: index for index, url in enumerate(urls)}
 
-            def hold() -> int:
-                return 0 if research.done() else CLAIM_RESERVE
+            def spare() -> int:  # units kept for an exact search still to be answered
+                return 1 if self.exact_open else 0
 
+            def hold() -> int:
+                return spare() + (0 if research.done() else CLAIM_RESERVE)
+
+            late = asyncio.ensure_future(self.late_exact())
             await self.extract_all(urls, hold)
             await self.deepen(urls, hold)
             await research
@@ -283,9 +330,14 @@ class Build:
             # search runs beside them with whatever those reads do not need.
             rest = list(dict.fromkeys(cited + urls))
             await asyncio.gather(
-                self.extract_all(rest, lambda: 0),
-                self.deepen(rest, lambda: sum(u not in self.tried for u in rest)))
+                late,
+                self.extract_all(rest, spare),
+                self.deepen(rest, lambda: spare() + sum(u not in self.tried for u in rest)))
         finally:
-            if not research.done():
-                research.cancel()
-                await asyncio.gather(research, return_exceptions=True)
+            unfinished = [task for task in (research, late) if task is not None and not task.done()]
+            for task in unfinished:
+                task.cancel()
+            await asyncio.gather(*unfinished, return_exceptions=True)
+
+
+warm()  # at import, which is service start-up

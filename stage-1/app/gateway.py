@@ -47,7 +47,8 @@ NO_PAGE_STATUSES = frozenset({404, 410})  # RUL-13
 # The SDK's union models warn when WebRouter serialises a structured answer; claims are read raw.
 warnings.filterwarnings("ignore", message="Pydantic serializer warnings")
 
-_CAPTURE: ContextVar[list | None] = ContextVar("dossier_capture", default=None)
+# (answers of the exchange in progress, {"since": when it last sent or heard})
+_CAPTURE: ContextVar[tuple | None] = ContextVar("dossier_capture", default=None)
 
 
 async def _stamp(request: httpx.Request) -> None:
@@ -56,10 +57,12 @@ async def _stamp(request: httpx.Request) -> None:
 
 async def _retain(response: httpx.Response) -> None:
     """Keep the answer exactly as received. Request headers carry the key and are left out."""
-    sink = _CAPTURE.get()
-    if sink is None:
+    capture = _CAPTURE.get()
+    if capture is None:
         return
+    sink, exchange = capture
     body = await response.aread()
+    exchange["since"] = asyncio.get_running_loop().time()
     sent = response.request.extensions.get("dossier_sent")
     record = {
         "seconds": None if sent is None else round(asyncio.get_running_loop().time() - sent, 3),
@@ -85,6 +88,11 @@ class Ledger:
         self.spent = 0
         self.slowest = 0.0  # longest wait for any answer, in seconds
         self._reserved: dict[int, int] = {}
+        self.pending: list = []  # exchanges awaiting an answer
+
+    def waiting(self, now: float) -> float:
+        """How long the longest unanswered exchange has been quiet, in seconds."""
+        return max((now - exchange["since"] for exchange in self.pending), default=0.0)
 
     @property
     def stale(self) -> bool:
@@ -273,25 +281,32 @@ class Gateway:
         except Exception as exc:  # misconfigured: nothing was sent
             ledger.note(seq, [{"error": f"{type(exc).__name__}: {exc}"[:2000]}])
             return None, "not_sent", None
-        token = _CAPTURE.set(sink)
         loop = asyncio.get_running_loop()
         started = loop.time()
+        exchange = {"since": started}
+        token = _CAPTURE.set((sink, exchange))
+        ledger.pending.append(exchange)
+        answered = False
         try:
             value = await asyncio.wait_for(call(), self.call_timeout + 3)
+            answered = True
             return value, None, None
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # a provider failure never leaves a build (§5)
             status = _failure(exc, sink)
+            answered = status != "unobserved"
             code = sink[-1]["status"] if sink else None
             sink.append({"error": f"{type(exc).__name__}: {exc}"[:2000]})
             return None, status, code
         finally:
             _CAPTURE.reset(token)
+            ledger.pending.remove(exchange)
             # The wait for one answer: one exchange may hold two (a run's status, then its result).
             waits = [a["seconds"] for a in sink if a.get("seconds") is not None]
-            unanswered = not waits or "error" in sink[-1]
-            ledger.slowest = max([ledger.slowest, *waits] + ([loop.time() - started] if unanswered else []))
+            if not answered:
+                waits.append(loop.time() - exchange["since"])
+            ledger.slowest = max([ledger.slowest, *waits])
             ledger.note(seq, sink)
             if keep is not None:
                 keep.extend(sink)
@@ -370,6 +385,9 @@ class Gateway:
                     outcome = "abandoned"
                     return Result(outcome)
                 await asyncio.sleep(pause())
+                if ledger.stale or give_up():
+                    outcome = "abandoned"
+                    return Result(outcome)
                 latest, failed, _ = await self._send(ledger, seq, job.astatus, answers)
                 if failed:
                     failures += 1

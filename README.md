@@ -22,6 +22,9 @@ One dispatch is the only human input in the submitted run.
 
 To run stage 2, follow `stage-2/RUN.md`.
 
+- `presentation/`: the 10-slide deck (`Spec-to-Proof.pptx`), a 2-minute demo video of the real room and service, and the
+  3-minute spoken storyboard.
+
 ## Relation to other work by the same author
 The mandates and the run scripts were prepared before the run. A separate repository holds a *development* build of
 the same service made outside Band; it was kept out of the seats' workspace and none of its code is in `stage-N/`.

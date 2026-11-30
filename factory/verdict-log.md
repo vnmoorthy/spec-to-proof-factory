@@ -13,3 +13,4 @@ Process skips (time limit, dispatch rule): ledger acceptance criteria are per se
 | 14:55 | W1+W2 | 292e721ac472770232d1bd3d15430e2dc8422fe5 | W2, packaging ACCEPT; W1 D1, D2, D3 fixed; REJECT on T1 (Tavily path) pending W5 | isolated harness 122 passed (checks/s1-03-isolated-292e721); clean 2-CPU timing not evidenced | W5 | |
 | 14:58 | W4 | 292e721 | no findings (timing 15/15 under 10 s, max 9.07; research, faults clean); T1, R1 open | W5 35647dd | 35647dd | |
 | 15:22 | S1+S2 | cbc5176ac7899c638101e64220fc53cef6823958 | handed to verifier and adversary (native evidence by core: 88 unit tests, import round trip) | | | |
+| 15:3x | S1+S2 | 202d20938841019fe97cc42f542ba5cc15e30fee | ACCEPT (harness stage 2 12/12 isolated; bb2 6/6; oracle fuzz 4,500 sets 0 divergences; D4 fixed) | known limits RUL-26; screens' quality via surface run | | |

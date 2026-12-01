@@ -44,18 +44,17 @@ All five were fixed, retested and frozen. Each one is in [`factory/verdict-log.m
 ## How it works
 
 ```mermaid
-flowchart LR
-  H[Human<br/>one dispatch] --> L[lead · Opus<br/>ledger, handoffs, merges]
-  L --> C[core · Sonnet]
-  L --> S[surface · Sonnet]
-  C --> V[verifier · Opus<br/>own reading, oracle, harness]
+flowchart TB
+  H[Human dispatch] --> L[lead]
+  L --> C[core]
+  L --> S[surface]
+  C --> V[verifier]
   S --> V
-  V -->|ACCEPT names a commit| M[lead merges]
-  V -->|REJECT with a reproducer| L
-  C --> A[adversary · Opus<br/>races, faults, upgrades]
-  S --> A
+  V -->|REJECT| L
+  V -->|ACCEPT| M[merge]
+  V --> A[adversary]
   A -->|finding| L
-  M --> F[[freeze and tag the stage]]
+  M --> F[freeze and tag]
   F --> L
 ```
 

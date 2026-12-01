@@ -102,6 +102,8 @@ what failed and the known limits. The five [`mandates/`](mandates) are generic. 
 | `room.json` | The room as Band stored it: 1,483 messages |
 | `dossier-runway.com.json` | The live `runway.com` response: ready, 62 units, one field contested, five unknown |
 | `presentation/` | Slides, video, storyboard, images |
+| `docs/` | The product page that GitHub Pages serves |
+| tags `seat-*-end` | Where each seat finished, including three commits the lead had not merged |
 
 ## What is not done
 

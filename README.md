@@ -22,7 +22,7 @@ One dispatch is the only human input in the submitted run.
 
 To run stage 2, follow `stage-2/RUN.md`.
 
-- `presentation/`: the 10-slide deck (`Spec-to-Proof.pptx`), a 2-minute demo video of the real room and service, and the
+- `presentation/`: the 10-slide deck (`Spec-to-Proof.pptx`), a 3-minute demo video of the real room and service, and the
   3-minute spoken storyboard.
 
 ## Relation to other work by the same author
